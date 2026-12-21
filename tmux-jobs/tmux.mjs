@@ -8,14 +8,12 @@
  * @module tmux-jobs/tmux
  */
 
+import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { shellQuote } from './shell.mjs'
 
 const execFileAsync = promisify(execFile)
-
-/** Unit separator between tmux format fields; tmux expands it literally. */
-const SEP = '\u001f'
 
 /** Pane fields read together in one `list-panes` call. */
 const PANE_FIELDS = [
@@ -29,20 +27,40 @@ const PANE_FIELDS = [
   'pane_dead_status',
   'pane_dead_time',
   'session_created',
-  'pane_current_command',
-  'pane_start_command',
 ]
 
-/** tmux format string producing every {@link PANE_FIELDS} field. */
-const PANE_FORMAT = PANE_FIELDS.map(field => `#{${field}}`).join(SEP)
+/**
+ * A printable per-invocation separator.
+ *
+ * Older tmux versions are not the place to rely on an unusual control byte in
+ * a format string. This token is ordinary printable ASCII, generated for each
+ * listing so a session name cannot accidentally contain it. A listing whose
+ * fields still do not split into exactly the expected count is retried with a
+ * fresh token; it is never silently dropped, because a dropped pane would look
+ * like a closed job.
+ * @returns {string} a fresh separator.
+ */
+function newDelimiter() {
+  return `__DSH_TJ_${randomUUID().replaceAll('-', '').slice(0, 16)}__`
+}
+
+/**
+ * Build the per-pane format string with one delimiter.
+ * @param {string} delimiter - separator between fields.
+ * @returns {string} tmux format string.
+ */
+function paneFormat(delimiter) {
+  return PANE_FIELDS.map(field => `#{${field}}`).join(delimiter)
+}
 
 /**
  * Parse one formatted tmux pane line.
- * @param {string} line - line produced with {@link PANE_FORMAT}.
+ * @param {string} line - line produced with {@link paneFormat}.
+ * @param {string} delimiter - separator used to build the format.
  * @returns {object | undefined} the pane reading, or undefined when malformed.
  */
-function parsePaneLine(line) {
-  const parts = line.split(SEP)
+function parsePaneLine(line, delimiter) {
+  const parts = line.split(delimiter)
   if (parts.length !== PANE_FIELDS.length) return undefined
   const [
     serverPid,
@@ -55,8 +73,6 @@ function parsePaneLine(line) {
     paneDeadStatus,
     paneDeadTime,
     sessionCreated,
-    currentCommand,
-    startCommand,
   ] = parts
   if (paneId === undefined || paneId === '' || sessionName === undefined) return undefined
   return {
@@ -70,8 +86,6 @@ function parsePaneLine(line) {
     deadStatus: paneDeadStatus === '' ? undefined : Number.parseInt(paneDeadStatus, 10),
     deadTime: paneDeadTime === '' ? undefined : Number.parseInt(paneDeadTime, 10) * 1000,
     sessionCreated: sessionCreated === '' ? undefined : Number.parseInt(sessionCreated, 10) * 1000,
-    currentCommand: currentCommand === '' ? undefined : currentCommand,
-    startCommand: startCommand === '' ? undefined : startCommand,
   }
 }
 
@@ -96,6 +110,7 @@ function isNoServer(text) {
  *   listPanes: () => Promise<object>,
  *   newSession: (options: object) => Promise<object>,
  *   capturePane: (paneId: string, lines: number) => Promise<string | undefined>,
+ *   paneStartCommand: (paneId: string) => Promise<string | undefined>,
  *   pipePane: (paneId: string, logPath: string) => Promise<boolean>,
  *   setRemainOnExit: (target: string) => Promise<boolean>,
  *   killPane: (paneId: string) => Promise<boolean>,
@@ -145,8 +160,9 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
    * server" reading.
    * @returns {Promise<object>} the pane reading.
    */
-  async function listPanes() {
-    const result = await run(['list-panes', '-a', '-F', PANE_FORMAT], { maxBuffer: 64 * 1024 * 1024 })
+  async function listPanesOnce() {
+    const delimiter = newDelimiter()
+    const result = await run(['list-panes', '-a', '-F', paneFormat(delimiter)], { maxBuffer: 64 * 1024 * 1024 })
     if (!result.ok) {
       if (result.enoent === true) {
         return { ok: false, installed: false, error: 'tmux executable not found' }
@@ -160,16 +176,30 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
         error: (result.stderr.trim() || result.error?.message || `tmux list-panes exited ${String(result.code)}`),
       }
     }
-    const panes = result.stdout
-      .split('\n')
-      .filter(line => line.length > 0)
-      .map(parsePaneLine)
-      .filter(pane => pane !== undefined)
+    const panes = []
+    for (const line of result.stdout.split('\n')) {
+      if (line.length === 0) continue
+      const pane = parsePaneLine(line, delimiter)
+      if (pane === undefined) {
+        return { ok: false, installed: true, parseError: true, error: 'could not parse the tmux pane listing' }
+      }
+      panes.push(pane)
+    }
     if (panes.length === 0) {
       return { ok: true, installed: true, running: false, serverPid: null, panes: [] }
     }
     const serverPid = panes[0].serverPid ?? null
     return { ok: true, installed: true, running: true, serverPid, panes }
+  }
+
+  async function listPanes() {
+    let last
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reading = await listPanesOnce()
+      if (reading.ok || reading.parseError !== true) return reading
+      last = reading
+    }
+    return last
   }
 
   /**
@@ -178,7 +208,8 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
    * @returns {Promise<object>} the new pane fields, or a failure.
    */
   async function newSession({ name, shellCommand, cwd }) {
-    const args = ['new-session', '-d', '-P', '-F', PANE_FORMAT, '-s', name]
+    const delimiter = newDelimiter()
+    const args = ['new-session', '-d', '-P', '-F', paneFormat(delimiter), '-s', name]
     if (cwd !== undefined) args.push('-c', cwd)
     args.push(shellCommand)
     const result = await run(args, { maxBuffer: 16 * 1024 * 1024 })
@@ -187,7 +218,7 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
       return { ok: false, error: detail }
     }
     const line = result.stdout.split('\n').find(candidate => candidate.length > 0)
-    const pane = line === undefined ? undefined : parsePaneLine(line)
+    const pane = line === undefined ? undefined : parsePaneLine(line, delimiter)
     if (pane !== undefined) return { ok: true, pane }
     // tmux created the session but its printed reading was unusable: find it.
     const listed = await listPanes()
@@ -211,6 +242,18 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
       '-S', `-${lines}`, '-E', '-',
       '-t', paneId,
     ], { maxBuffer: 64 * 1024 * 1024 })
+    return result.ok ? result.stdout : undefined
+  }
+
+  /**
+   * Read the command tmux used to start one pane. Recovery matches the unique
+   * runner path in this string, so a pre-existing session with the same name
+   * is never mistaken for a job whose start was interrupted by a Harness crash.
+   * @param {string} paneId - tmux pane id (`%N`).
+   * @returns {Promise<string | undefined>} the start command, or undefined on failure.
+   */
+  async function paneStartCommand(paneId) {
+    const result = await run(['display-message', '-p', '-t', paneId, '#{pane_start_command}'], { maxBuffer: 1024 * 1024 })
     return result.ok ? result.stdout : undefined
   }
 
@@ -246,5 +289,5 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
     return result.ok
   }
 
-  return { listPanes, newSession, capturePane, pipePane, setRemainOnExit, killPane, bin }
+  return { listPanes, newSession, capturePane, paneStartCommand, pipePane, setRemainOnExit, killPane, bin }
 }

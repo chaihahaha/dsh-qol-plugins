@@ -233,6 +233,38 @@ test('does not re-send a notice already steering while the Agent is running', as
   assert.deepEqual(agent.removed, [])
 })
 
+test('delivers an explicitly retargeted notice to the chosen Session', async () => {
+  const ownerSession = fakeSession('S1')
+  const owner = fakeAgent(ownerSession)
+  const targetSession = fakeSession('T')
+  const target = fakeAgent(targetSession)
+  const ctx = fakeCtx(new Map([
+    ['agents', { get: id => id === 'S1' ? owner : id === 'T' ? target : undefined }],
+    ['sessions', { flush: async () => true }],
+  ]))
+  const outcome = await createDelivery({ ctx }).attempt(record({ deliverySessionId: 'T' }), async () => {})
+  assert.equal(outcome.status, 'delivered')
+  assert.equal(target.steers.length, 1)
+  assert.equal(owner.steers.length, 0)
+})
+
+test('validates explicit target Sessions', async () => {
+  const headers = new Map([
+    ['good', { id: 'good' }],
+    ['sub', { id: 'sub', origin: 'subagent' }],
+  ])
+  const ctx = fakeCtx(new Map([
+    ['agents', { get: () => undefined }],
+    ['sessionPersistence', { stat: async id => headers.has(id) ? { header: headers.get(id) } : undefined }],
+    ['workspaceRegistry', { archivedSessionIds: ['archived'] }],
+  ]))
+  const delivery = createDelivery({ ctx })
+  assert.equal((await delivery.validateTarget('good')).ok, true)
+  assert.equal((await delivery.validateTarget('missing')).ok, false)
+  assert.equal((await delivery.validateTarget('sub')).ok, false)
+  assert.equal((await delivery.validateTarget('archived')).ok, false)
+})
+
 test('followup delivery mode keeps the ordinary next-turn queue', async () => {
   const session = fakeSession()
   const agent = fakeAgent(session)

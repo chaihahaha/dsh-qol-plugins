@@ -10,7 +10,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { normalizeTerminal, shellQuote, tailBytes, trimBlankEdges } from './shell.mjs'
+import { normalizeTerminal, shellQuote, stripPaneDeadBanner, tailBytes, trimBlankEdges } from './shell.mjs'
 import { renderNotification } from './notice.mjs'
 import { isJobId } from './store.mjs'
 
@@ -28,14 +28,13 @@ function newJobId() {
 }
 
 /**
- * Wait without keeping the process alive.
+ * Wait for an active operation (kill grace or pipe flush).
  * @param {number} milliseconds - delay.
  * @returns {Promise<void>} completion.
  */
 function sleep(milliseconds) {
   return new Promise(resolve => {
-    const timer = setTimeout(resolve, milliseconds)
-    timer.unref?.()
+    setTimeout(resolve, milliseconds)
   })
 }
 
@@ -47,6 +46,68 @@ function sleep(milliseconds) {
  */
 function paneKey(serverPid, paneId) {
   return `${serverPid ?? ''}\u0000${paneId}`
+}
+
+/**
+ * Whether a command string mentions a tmux session, window, or pane id as a
+ * standalone token rather than as a substring of another word.
+ * @param {string} command - shell command text.
+ * @param {string} token - session name, session id, or window id.
+ * @returns {boolean} whether the token is mentioned.
+ */
+function mentionsToken(command, token) {
+  if (typeof command !== 'string' || typeof token !== 'string' || token === '') return false
+  let index = command.indexOf(token)
+  while (index !== -1) {
+    const before = index === 0 ? '' : command[index - 1]
+    const after = command[index + token.length] ?? ''
+    if (!/[A-Za-z0-9._-]/.test(before) && !/[A-Za-z0-9._-]/.test(after)) return true
+    index = command.indexOf(token, index + 1)
+  }
+  return false
+}
+
+/**
+ * Whether a process group still has a live member.
+ * @param {number | undefined} pid - group leader pid (tmux pane pid).
+ * @returns {boolean} whether the group (or the leader pid) is live.
+ */
+function processGroupAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    if (error?.code !== 'ESRCH') return true
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
+/**
+ * Send a signal to a pane's process group, falling back to the leader pid.
+ * @param {number | undefined} pid - group leader pid.
+ * @param {NodeJS.Signals} signal - signal to send.
+ * @returns {boolean} whether the signal was delivered to at least one target.
+ */
+function signalProcessGroup(pid, signal) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(-pid, signal)
+    return true
+  } catch (error) {
+    if (error?.code !== 'ESRCH') return false
+    try {
+      process.kill(pid, signal)
+      return true
+    } catch {
+      return false
+    }
+  }
 }
 
 /**
@@ -161,7 +222,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     const now = Date.now()
     let delay = Number.POSITIVE_INFINITY
     for (const record of records.values()) {
-      if (record.state === 'running') {
+      if (record.state === 'running' || record.state === 'starting') {
         delay = Math.min(delay, config.pollIntervalMs)
         continue
       }
@@ -190,7 +251,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         const { records: loaded, errors } = await store.load()
         for (const problem of errors) warn(`ignored a stored record: ${problem}`)
         for (const record of loaded) {
-          if (record.state !== 'running' && record.state !== 'finished') {
+          if (record.state !== 'running' && record.state !== 'starting' && record.state !== 'finished') {
             warn(`ignored record ${String(record.id)} with state ${JSON.stringify(record.state)}`)
             continue
           }
@@ -262,14 +323,159 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
   }
 
   /**
-   * Record one job's terminal outcome, persist its output, then clean its pane.
-   * @param {object} record - running job record.
-   * @param {{ kind: string, exitCode?: number, reason?: string, pane?: object, suppressNotification?: boolean }} outcome - terminal outcome.
+   * Whether a tracked pane is still alive.
+   * @param {object} record - job record.
+   * @returns {Promise<boolean | undefined>} true alive, false gone/dead, undefined when tmux could not be queried.
+   */
+  async function paneAliveStatus(record) {
+    const listing = await tmux.listPanes()
+    if (!listing.ok || listing.installed !== true) return undefined
+    if (listing.running !== true) return false
+    const expected = record.tmux?.serverPid
+    if (typeof expected === 'number' && typeof listing.serverPid === 'number' && expected !== listing.serverPid) return false
+    const pane = listing.panes.find(candidate => candidate.paneId === record.tmux?.paneId)
+    if (pane === undefined) return false
+    return pane.dead !== true
+  }
+
+  /**
+   * Capture a job's final output from its log and, when necessary, its pane.
+   * @param {object} record - job record.
+   * @param {{ pane?: object }} outcome - terminal outcome.
+   * @returns {Promise<{ ok: boolean, output: string, truncated: boolean, error?: string }>} collected output.
+   */
+  async function collectOutput(record, outcome) {
+    let raw = ''
+    let logTruncated = false
+    let readError
+    try {
+      const read = await store.readLogTail(record.id, Math.max(config.inlineOutputBytes * 4, 32_768))
+      raw = read.text
+      logTruncated = read.truncated
+    } catch (error) {
+      readError = error
+    }
+    let output = normalizeTerminal(raw)
+    let captureError
+    const pipeTrusted = record.output?.mode !== 'tee' && record.output?.pipeStarted === true
+    const needsCapture = output.trim() === '' && (!pipeTrusted || readError !== undefined)
+    if (needsCapture) {
+      const pane = outcome.pane ?? await currentPane(record)
+      if (pane !== undefined) {
+        const captured = await tmux.capturePane(record.tmux.paneId, config.captureLines)
+        if (captured !== undefined) {
+          const normalized = normalizeTerminal(stripPaneDeadBanner(captured))
+          if (normalized.trim() !== '') {
+            output = normalized
+            logTruncated = false
+          }
+        } else {
+          captureError = 'tmux capture-pane did not return a reading'
+        }
+      }
+    }
+    if (readError !== undefined && output.trim() === '') {
+      return {
+        ok: false,
+        output: '',
+        truncated: logTruncated,
+        error: `could not read the output log: ${errorText(readError)}`,
+      }
+    }
+    if (captureError !== undefined && output.trim() === '') {
+      return { ok: false, output: '', truncated: logTruncated, error: captureError }
+    }
+    return { ok: true, output, truncated: logTruncated }
+  }
+
+  /**
+   * Reconcile a job whose start was persisted before its tmux session became
+   * a running record. This closes the crash window between creating the tmux
+   * session and persisting its pane identity.
+   * @param {object} record - record in state `starting`.
+   * @param {object} listing - current pane listing.
    * @returns {Promise<void>} completion.
    */
-  async function finishRecord(record, outcome) {
-    if (stopped || record.state === 'finished' || busy.has(record.id)) return
+  async function recoverStarting(record, listing) {
+    if (stopped || record.state !== 'starting' || busy.has(record.id)) return
     busy.add(record.id)
+    try {
+      if (listing?.ok !== true || listing.installed !== true) return
+      let matched
+      if (listing.running === true) {
+        for (const pane of listing.panes) {
+          const start = await tmux.paneStartCommand(pane.paneId)
+          if (start === undefined) return
+          const marker = typeof record.runnerPath === 'string' && record.runnerPath !== ''
+            ? start.includes(record.runnerPath)
+            : false
+          if (marker || start.includes(record.id)) {
+            matched = pane
+            break
+          }
+        }
+      }
+      if (matched !== undefined) {
+        record.tmux = {
+          ...record.tmux,
+          serverPid: listing.serverPid,
+          sessionId: matched.sessionId,
+          sessionName: matched.sessionName,
+          windowId: matched.windowId,
+          paneId: matched.paneId,
+          panePid: matched.panePid,
+          sessionCreated: matched.sessionCreated,
+        }
+        record.state = 'running'
+        record.preparedAt = Date.now()
+        record.cleanupPane = true
+        await persist(record)
+        indexPane(record)
+        return
+      }
+
+      let started = false
+      let status
+      try {
+        started = await store.hasStarted(record.id)
+        status = await store.readStatus(record.id)
+      } catch (error) {
+        warnThrottled(`recover-read:${record.id}`, `could not inspect starting job ${record.id}: ${errorText(error)}`)
+        return
+      }
+      const now = Date.now()
+      const graceExpired = now - (typeof record.createdAt === 'number' ? record.createdAt : 0) >= config.startingGraceMs
+      if (status === undefined && !graceExpired) return
+      record.cleanupPane = false
+      if (status !== undefined) {
+        await finishRecord(record, { kind: 'exited', exitCode: status, reason: 'recovered after a Harness restart' }, { ignoreBusy: true })
+      } else if (started) {
+        await finishRecord(record, { kind: 'session-closed', reason: 'the tmux session ended before tracking attached' }, { ignoreBusy: true })
+      } else {
+        await finishRecord(record, { kind: 'start-failed', reason: 'the tmux session was not found after the Harness restarted' }, { ignoreBusy: true })
+      }
+    } catch (error) {
+      warnThrottled(`recover:${record.id}`, `could not recover starting job ${record.id}: ${errorText(error)}`)
+    } finally {
+      busy.delete(record.id)
+      ensureTick(0)
+    }
+  }
+
+  /**
+   * Record one job's terminal outcome, persist its output, then clean its pane.
+   * @param {object} record - running or recovered job record.
+   * @param {{ kind: string, exitCode?: number, reason?: string, pane?: object, suppressNotification?: boolean, forceFinalize?: boolean }} outcome - terminal outcome.
+   * @param {{ ignoreBusy?: boolean }} [options] - caller already holds the per-job busy claim.
+   * @returns {Promise<void>} completion.
+   */
+  async function finishRecord(record, outcome, options = {}) {
+    const ownsBusy = options.ignoreBusy !== true
+    if (stopped || record.state === 'finished') return
+    if (ownsBusy) {
+      if (busy.has(record.id)) return
+      busy.add(record.id)
+    }
     try {
       let exitCode = outcome.exitCode
       if (exitCode === undefined && record.output?.mode === 'tee') {
@@ -287,38 +493,38 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         await sleep(config.pipeSettleMs)
       }
 
-      let raw = ''
-      let logTruncated = false
-      try {
-        const read = await store.readLogTail(record.id, Math.max(config.inlineOutputBytes * 4, 32_768))
-        raw = read.text
-        logTruncated = read.truncated
-      } catch (error) {
-        warnThrottled(`read:${record.id}`, `could not read output for job ${record.id}: ${errorText(error)}`)
-      }
-      let output = normalizeTerminal(raw)
-
-      const captureFallback = (record.output?.mode !== 'tee' && record.output?.pipeStarted !== true)
-        || output.trim() === ''
-      if (captureFallback) {
-        const pane = outcome.pane ?? await currentPane(record)
-        if (pane !== undefined) {
-          const captured = await tmux.capturePane(record.tmux.paneId, config.captureLines)
-          if (captured !== undefined && captured.trim() !== '') {
-            output = normalizeTerminal(captured)
-            logTruncated = false
-          }
-        }
-      }
-
-      const bounded = tailBytes(trimBlankEdges(output), config.inlineOutputBytes)
-      const logPath = record.output?.logPath ?? store.paths(record.id).log
       const now = Date.now()
+      const collection = await collectOutput(record, outcome)
+      let attempts = record.outputRetry?.attempts ?? 0
+      if (!collection.ok) {
+        attempts += 1
+        if (outcome.forceFinalize !== true && attempts <= config.outputRetryLimit) {
+          record.outputRetry = { attempts, lastError: collection.error, updatedAt: now }
+          try {
+            await persist(record)
+          } catch (error) {
+            warnThrottled(`capture-persist:${record.id}`, `could not persist output retry for job ${record.id}: ${errorText(error)}`)
+          }
+          warnThrottled(`capture:${record.id}`, `output capture for job ${record.id} failed (attempt ${attempts}): ${collection.error}; retrying`)
+          return
+        }
+      } else {
+        delete record.outputRetry
+      }
+      const captureFailed = !collection.ok
+
+      const bounded = tailBytes(trimBlankEdges(collection.output ?? ''), config.inlineOutputBytes)
+      const logPath = record.output?.logPath ?? store.paths(record.id).log
       const result = {
         outputTail: bounded.text,
-        truncated: bounded.truncated || logTruncated,
+        truncated: bounded.truncated || collection.truncated === true,
         logPath,
         capturedAt: now,
+        ...(captureFailed ? {
+          captureFailed: true,
+          captureAttempts: attempts,
+          ...(collection.error === undefined ? {} : { captureError: collection.error }),
+        } : {}),
       }
 
       const previous = record.notification
@@ -330,6 +536,8 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         ...(outcome.reason === undefined ? {} : { reason: outcome.reason }),
       }
       record.result = result
+      if (captureFailed) record.cleanupPane = false
+      delete record.outputRetry
       const notification = previous !== undefined && previous !== null
         ? { ...previous }
         : { id: randomUUID(), createdAt: now }
@@ -354,7 +562,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     } catch (error) {
       warnThrottled(`finish:${record.id}`, `could not finish job ${record.id}: ${errorText(error)}`)
     } finally {
-      busy.delete(record.id)
+      if (ownsBusy) busy.delete(record.id)
       ensureTick(0)
     }
   }
@@ -429,38 +637,50 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     if (stopped || ticking) return
     ticking = true
     try {
-      const running = [...records.values()].filter(record => record.state === 'running')
-      if (running.length > 0) {
+      const active = [...records.values()].filter(record => record.state === 'running' || record.state === 'starting')
+      if (active.length > 0) {
         const listing = await tmux.listPanes()
         if (!listing.ok) {
           warnThrottled('list', `tmux pane query failed: ${listing.error}`)
         } else if (listing.installed !== true) {
-          warnThrottled('installed', 'tmux executable is unavailable while jobs are running')
-        } else if (listing.running !== true) {
-          for (const record of running) {
-            if (busy.has(record.id)) continue
-            await finishRecord(record, { kind: 'session-closed', reason: 'the tmux server is no longer running' })
-          }
+          warnThrottled('installed', 'tmux executable is unavailable while jobs are active')
         } else {
-          const panes = new Map(listing.panes.map(pane => [pane.paneId, pane]))
-          for (const record of running) {
-            if (busy.has(record.id)) continue
-            const expected = record.tmux?.serverPid
-            if (typeof expected === 'number' && typeof listing.serverPid === 'number' && expected !== listing.serverPid) {
-              await finishRecord(record, { kind: 'session-closed', reason: 'the tmux server restarted' })
-              continue
+          const running = active.filter(record => record.state === 'running')
+          const starting = active.filter(record => record.state === 'starting')
+          if (listing.running !== true) {
+            for (const record of running) {
+              if (busy.has(record.id)) continue
+              await finishRecord(record, { kind: 'session-closed', reason: 'the tmux server is no longer running' })
             }
-            const pane = panes.get(record.tmux?.paneId)
-            if (pane === undefined) {
-              await finishRecord(record, { kind: 'session-closed', reason: 'the pane is gone' })
-              continue
+            for (const record of starting) {
+              if (busy.has(record.id)) continue
+              await recoverStarting(record, listing)
             }
-            if (pane.dead === true) {
-              await finishRecord(record, { kind: 'exited', exitCode: pane.deadStatus, pane })
-              continue
+          } else {
+            const panes = new Map(listing.panes.map(pane => [pane.paneId, pane]))
+            for (const record of running) {
+              if (busy.has(record.id)) continue
+              const expected = record.tmux?.serverPid
+              if (typeof expected === 'number' && typeof listing.serverPid === 'number' && expected !== listing.serverPid) {
+                await finishRecord(record, { kind: 'session-closed', reason: 'the tmux server restarted' })
+                continue
+              }
+              const pane = panes.get(record.tmux?.paneId)
+              if (pane === undefined) {
+                await finishRecord(record, { kind: 'session-closed', reason: 'the pane is gone' })
+                continue
+              }
+              if (pane.dead === true) {
+                await finishRecord(record, { kind: 'exited', exitCode: pane.deadStatus, pane })
+                continue
+              }
+              if (record.preparedAt === undefined || record.preparedAt === null) {
+                await prepareRecord(record, pane)
+              }
             }
-            if (record.preparedAt === undefined || record.preparedAt === null) {
-              await prepareRecord(record, pane)
+            for (const record of starting) {
+              if (busy.has(record.id)) continue
+              await recoverStarting(record, listing)
             }
           }
         }
@@ -481,6 +701,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
    * @param {{
    *   ownerSessionId: string, ownerOrigin?: string, fallbackSessionId?: string,
    *   ownerSeq?: number, command: string, description?: string, cwd?: string,
+   *   startedAt?: number, endedAt?: number,
    * }} info - attribution of the shell call.
    * @param {object} before - pane listing before the command.
    * @param {object} after - pane listing after the command.
@@ -492,12 +713,27 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     if (typeof after.serverPid !== 'number') return
     const freshServer = before.running !== true || before.serverPid !== after.serverPid
     const known = new Set(before.running === true ? before.panes.map(pane => pane.paneId) : [])
+    const beforeSessions = new Set(before.running === true ? before.panes.map(pane => pane.sessionId) : [])
     const candidates = freshServer
       ? after.panes
       : after.panes.filter(pane => !known.has(pane.paneId))
     for (const pane of candidates) {
       const key = paneKey(after.serverPid, pane.paneId)
       if (byPane.has(key)) continue
+      if (config.autoAdoptRequireName) {
+        // Attribute only a pane the command names or targets. A pane the user
+        // or another Session created concurrently is not mentioned and stays
+        // untracked. This is a heuristic, not a security boundary.
+        const mentioned = mentionsToken(info.command, pane.sessionName)
+          || mentionsToken(info.command, pane.sessionId)
+          || mentionsToken(info.command, pane.windowId)
+        if (!mentioned) continue
+        if (!beforeSessions.has(pane.sessionId) && typeof pane.sessionCreated === 'number' && typeof info.startedAt === 'number') {
+          const tolerance = 2000
+          if (pane.sessionCreated < info.startedAt - tolerance) continue
+          if (typeof info.endedAt === 'number' && pane.sessionCreated > info.endedAt + tolerance) continue
+        }
+      }
       const id = newJobId()
       const now = Date.now()
       const record = {
@@ -576,10 +812,10 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
    * @param {{
    *   ownerSessionId: string, ownerOrigin?: string, fallbackSessionId?: string,
    *   ownerSeq?: number, command: string, description?: string,
-   *   name?: string, cwd?: string,
+   *   name?: string, cwd?: string, targetSessionId?: string,
    * }} request - validated start request.
    * @returns {Promise<object>} the persisted record.
-   * @throws {Error} when tmux cannot create the session.
+   * @throws {Error} when tmux cannot create the session or the target Session is invalid.
    */
   async function startJob(request) {
     await start()
@@ -587,6 +823,12 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     if (owner === undefined) throw new Error('tmux_jobs needs a Session; call it from an Agent turn')
     const command = typeof request.command === 'string' ? request.command : ''
     if (command.trim() === '') throw new Error('command must be a non-empty string')
+    let targetSessionId
+    if (request.targetSessionId !== undefined) {
+      const valid = await delivery.validateTarget(request.targetSessionId)
+      if (valid.ok !== true) throw new Error(valid.error)
+      targetSessionId = request.targetSessionId.trim()
+    }
     let sessionName = request.name
     if (sessionName !== undefined) {
       if (typeof sessionName !== 'string' || !/^[A-Za-z0-9._-]{1,128}$/.test(sessionName)) {
@@ -600,30 +842,18 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     const runner = [
       '#!/usr/bin/env bash',
       'set -u',
+      `printf 'started\n' > ${shellQuote(paths.started)} 2>/dev/null || true`,
       `${shellQuote(tmux.bin)} set-option -w -t "$TMUX_PANE" remain-on-exit on >/dev/null 2>&1 || true`,
       `cd ${shellQuote(request.cwd ?? process.cwd())} || exit 1`,
       'set -o pipefail',
       `bash ${shellQuote(paths.command)} 2>&1 | tee -a ${shellQuote(paths.log)}`,
       'status=${PIPESTATUS[0]}',
-      `printf '%s\\n' "$status" > ${shellQuote(paths.status)}.tmp.$$ && mv -f ${shellQuote(paths.status)}.tmp.$$ ${shellQuote(paths.status)}`,
+      `printf '%s\n' "$status" > ${shellQuote(paths.status)}.tmp.$$ && mv -f ${shellQuote(paths.status)}.tmp.$$ ${shellQuote(paths.status)}`,
       'exit "$status"',
       '',
     ].join('\n')
     await store.writeRunner(id, runner)
-    const created = await tmux.newSession({
-      name: sessionName,
-      cwd: request.cwd,
-      shellCommand: `/bin/bash ${shellQuote(paths.runner)}`,
-    })
-    if (created.ok !== true) {
-      try {
-        await store.removeArtifacts(id)
-      } catch {
-        // The start failure is the actionable error.
-      }
-      throw new Error(`could not start tmux session "${sessionName}": ${created.error}`)
-    }
-    const pane = created.pane
+
     const now = Date.now()
     const record = {
       v: 1,
@@ -632,23 +862,15 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       ownerSessionId: owner,
       ownerOrigin: request.ownerOrigin,
       fallbackSessionId: request.fallbackSessionId,
+      ...(targetSessionId !== undefined && targetSessionId !== owner ? { deliverySessionId: targetSessionId } : {}),
       ownerSeq: request.ownerSeq,
       command,
       description: typeof request.description === 'string' ? request.description : '',
       cwd: request.cwd,
-      tmux: {
-        serverPid: pane.serverPid,
-        sessionId: pane.sessionId,
-        sessionName: pane.sessionName,
-        windowId: pane.windowId,
-        paneId: pane.paneId,
-        panePid: pane.panePid,
-        sessionCreated: pane.sessionCreated,
-      },
+      tmux: { sessionName },
       createdAt: now,
       startedAt: now,
-      state: 'running',
-      preparedAt: now,
+      state: 'starting',
       cleanupPane: true,
       output: {
         mode: 'tee',
@@ -658,19 +880,49 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       },
       commandPath: paths.command,
       runnerPath: paths.runner,
+      startedPath: paths.started,
       statusPath: paths.status,
     }
+    // Persist the intent before touching tmux. A crash after this point can be
+    // reconciled by matching the unique runner path on the surviving pane.
     try {
       await persist(record)
-      indexPane(record)
     } catch (error) {
-      try {
-        await tmux.killPane(pane.paneId)
-      } catch {
-        // The record failure is the actionable error.
-      }
+      records.delete(id)
+      try { await store.removeArtifacts(id) } catch { /* the persist failure is the actionable error */ }
       throw new Error(`could not persist the new job: ${errorText(error)}`)
     }
+
+    const created = await tmux.newSession({
+      name: sessionName,
+      cwd: request.cwd,
+      shellCommand: `/bin/bash ${shellQuote(paths.runner)}`,
+    })
+    if (created.ok !== true) {
+      records.delete(id)
+      try { await store.removeArtifacts(id) } catch { /* the start failure is the actionable error */ }
+      throw new Error(`could not start tmux session "${sessionName}": ${created.error}`)
+    }
+    const pane = created.pane
+    record.tmux = {
+      serverPid: pane.serverPid,
+      sessionId: pane.sessionId,
+      sessionName: pane.sessionName,
+      windowId: pane.windowId,
+      paneId: pane.paneId,
+      panePid: pane.panePid,
+      sessionCreated: pane.sessionCreated,
+    }
+    record.state = 'running'
+    record.preparedAt = Date.now()
+    record.cleanupPane = true
+    try {
+      await persist(record)
+    } catch (error) {
+      // The durable starting record still lets a restart recover the pane.
+      warnThrottled(`start-persist:${id}`, `could not persist the running state for job ${id}: ${errorText(error)}`)
+    }
+    indexPane(record)
     ensureTick(0)
     return record
   }
@@ -682,7 +934,9 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
    * @returns {boolean} whether the Session owns the job or its subagent fallback.
    */
   function authorized(record, sessionId) {
-    return record.ownerSessionId === sessionId || record.fallbackSessionId === sessionId
+    return record.ownerSessionId === sessionId
+      || record.fallbackSessionId === sessionId
+      || record.deliverySessionId === sessionId
   }
 
   /**
@@ -711,6 +965,49 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
   }
 
   /**
+   * Redirect a job's completion notice to another Session. Only the launching
+   * Session (or its subagent parent fallback) may retarget it.
+   * @param {object} record - job record.
+   * @param {string | undefined} targetSessionId - new target, or undefined to restore the launching Session.
+   * @param {string} actorSessionId - Session requesting the change.
+   * @returns {Promise<object>} the updated record.
+   * @throws {Error} when the actor may not retarget, the target is invalid, or the notice is already queued/delivered.
+   */
+  async function retargetJob(record, targetSessionId, actorSessionId) {
+    if (record.ownerSessionId !== actorSessionId && record.fallbackSessionId !== actorSessionId) {
+      throw new Error('only the Session that launched the job can retarget its completion notice')
+    }
+    const notification = record.notification
+    if (notification?.deliveredAt !== undefined) {
+      throw new Error('the completion notice has already been delivered')
+    }
+    if (notification?.targetSessionId !== undefined) {
+      throw new Error('a delivery for the completion notice has already been attempted; retarget the job before it finishes')
+    }
+    let next
+    if (targetSessionId !== undefined) {
+      const valid = await delivery.validateTarget(targetSessionId)
+      if (valid.ok !== true) throw new Error(valid.error)
+      const trimmed = targetSessionId.trim()
+      next = trimmed === record.ownerSessionId ? undefined : trimmed
+    }
+    if (next === record.deliverySessionId) return record
+    if (next === undefined) delete record.deliverySessionId
+    else record.deliverySessionId = next
+    if (notification !== undefined && notification !== null) {
+      delete notification.undeliverableAt
+      delete notification.lastError
+      delete notification.attempts
+      delete notification.nextAttemptAt
+      delete notification.targetSessionId
+      delete notification.fromSeq
+    }
+    await persist(record)
+    if (record.state === 'finished') void maybeNotify(record)
+    return record
+  }
+
+  /**
    * Read the current tail of a job's output, falling back to the live pane.
    * @param {object} record - job record.
    * @param {number} maxBytes - output byte budget.
@@ -728,10 +1025,10 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       warnThrottled(`tool-read:${record.id}`, `could not read output for job ${record.id}: ${errorText(error)}`)
     }
     let output = normalizeTerminal(raw)
-    if (output.trim() === '' && record.state === 'running') {
+    if (output.trim() === '' && (record.state === 'running' || record.result?.captureFailed === true)) {
       const captured = await tmux.capturePane(record.tmux.paneId, config.captureLines)
       if (captured !== undefined) {
-        output = normalizeTerminal(captured)
+        output = normalizeTerminal(stripPaneDeadBanner(captured))
         truncated = false
       }
     }
@@ -748,9 +1045,46 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
    * @returns {Promise<boolean>} whether the job was running and is now stopped.
    */
   async function killJob(record) {
-    if (record.state !== 'running') return false
-    await finishRecord(record, { kind: 'killed', suppressNotification: true })
-    return record.state === 'finished'
+    if (record.state !== 'running' || busy.has(record.id)) return false
+    busy.add(record.id)
+    try {
+      const paneId = record.tmux?.paneId
+      if (typeof paneId !== 'string' || paneId === '') return false
+      const panePid = record.tmux?.panePid
+      try {
+        await tmux.killPane(paneId)
+      } catch {
+        // Verification below decides whether the pane actually stopped.
+      }
+      await sleep(config.killGraceMs)
+      let alive = await paneAliveStatus(record)
+      let groupAlive = processGroupAlive(panePid)
+      if (alive !== false || groupAlive) {
+        signalProcessGroup(panePid, 'SIGTERM')
+        await sleep(config.killGraceMs)
+        alive = await paneAliveStatus(record)
+        groupAlive = processGroupAlive(panePid)
+      }
+      if (alive === true || groupAlive) {
+        signalProcessGroup(panePid, 'SIGKILL')
+        await sleep(config.killGraceMs)
+        alive = await paneAliveStatus(record)
+        groupAlive = processGroupAlive(panePid)
+      }
+      if (alive !== false || groupAlive) {
+        warnThrottled(`kill:${record.id}`,
+          `could not confirm that job ${record.id} stopped (pane alive=${String(alive)}, process group alive=${String(groupAlive)})`)
+        return false
+      }
+      await finishRecord(record, { kind: 'killed', suppressNotification: true, forceFinalize: true }, { ignoreBusy: true })
+      return record.state === 'finished'
+    } catch (error) {
+      warnThrottled(`kill:${record.id}`, `could not stop job ${record.id}: ${errorText(error)}`)
+      return false
+    } finally {
+      busy.delete(record.id)
+      ensureTick(0)
+    }
   }
 
   /**
@@ -772,6 +1106,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     startJob,
     listJobs,
     findJob,
+    retargetJob,
     readOutput,
     killJob,
     dispose,

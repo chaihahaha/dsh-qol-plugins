@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { normalizeTerminal, shellQuote, tailBytes, trimBlankEdges } from '../shell.mjs'
+import { normalizeTerminal, shellQuote, stripPaneDeadBanner, tailBytes, trimBlankEdges } from '../shell.mjs'
 
 test('normalizeTerminal removes colors and collapses carriage-return progress to its final line', () => {
   const raw = '\u001b[31mred\u001b[0m\r\nprogress 10%\rprogress 20%\nnext\n'
@@ -20,4 +20,9 @@ test('tailBytes keeps complete UTF-8 sequences', () => {
 
 test('shellQuote quotes single quotes', () => {
   assert.equal(shellQuote("a'b"), "'a'\\''b'")
+})
+
+test('stripPaneDeadBanner removes only the synthetic footer', () => {
+  const text = 'real output\nPane is dead (status 0, Mon Dec 21 16:14:38 2026)\nmore output\n'
+  assert.equal(stripPaneDeadBanner(text), 'real output\nmore output\n')
 })

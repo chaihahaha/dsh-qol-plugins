@@ -18,9 +18,13 @@ export const DEFAULTS = Object.freeze({
   inlineOutputBytes: 8192,
   toolOutputMaxBytes: 256 * 1024,
   pipeSettleMs: 150,
+  outputRetryLimit: 3,
+  killGraceMs: 200,
+  startingGraceMs: 5000,
   notificationRetryMaxMs: 60_000,
   listLimit: 50,
   autoAdopt: true,
+  autoAdoptRequireName: true,
   deliveryMode: 'steer',
   toolNames: Object.freeze(['bash', 'pwsh']),
 })
@@ -184,8 +188,12 @@ function deliveryMode(value) {
  *   inlineOutputBytes: number,
  *   toolOutputMaxBytes: number,
  *   pipeSettleMs: number,
+ *   outputRetryLimit: number,
+ *   killGraceMs: number,
+ *   startingGraceMs: number,
  *   notificationRetryMaxMs: number,
  *   listLimit: number,
+ *   autoAdoptRequireName: boolean,
  *   deliveryMode: 'steer' | 'followup',
  * }>} the resolved configuration.
  * @throws {TypeError} when a field is invalid.
@@ -206,8 +214,12 @@ export function resolveConfig(raw) {
     inlineOutputBytes: integer(config.inlineOutputBytes, 'inlineOutputBytes', DEFAULTS.inlineOutputBytes, 256, 1024 * 1024),
     toolOutputMaxBytes: integer(config.toolOutputMaxBytes, 'toolOutputMaxBytes', DEFAULTS.toolOutputMaxBytes, 256, 16 * 1024 * 1024),
     pipeSettleMs: integer(config.pipeSettleMs, 'pipeSettleMs', DEFAULTS.pipeSettleMs, 0, 5000),
+    outputRetryLimit: integer(config.outputRetryLimit, 'outputRetryLimit', DEFAULTS.outputRetryLimit, 0, 100),
+    killGraceMs: integer(config.killGraceMs, 'killGraceMs', DEFAULTS.killGraceMs, 10, 5000),
+    startingGraceMs: integer(config.startingGraceMs, 'startingGraceMs', DEFAULTS.startingGraceMs, 100, 60_000),
     notificationRetryMaxMs: integer(config.notificationRetryMaxMs, 'notificationRetryMaxMs', DEFAULTS.notificationRetryMaxMs, 1000, 600_000),
     listLimit: integer(config.listLimit, 'listLimit', DEFAULTS.listLimit, 1, 1000),
+    autoAdoptRequireName: boolean(config.autoAdoptRequireName, 'autoAdoptRequireName', DEFAULTS.autoAdoptRequireName),
     deliveryMode: deliveryMode(config.deliveryMode),
   })
 }

@@ -62,6 +62,7 @@ test('tmux adapter creates, logs, captures, and reports pane exit', async t => {
   assert.equal(created.ok, true)
   assert.equal(created.pane.sessionName, 'adapter-test')
   assert.equal(created.pane.dead, false)
+  assert.match(await tmux.paneStartCommand(created.pane.paneId) ?? '', /sleep 0\.3/)
 
   assert.equal(await tmux.setRemainOnExit(created.pane.paneId), true)
   const log = join(root, 'out.log')

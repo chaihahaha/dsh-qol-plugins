@@ -41,6 +41,20 @@ export function normalizeTerminal(text) {
 }
 
 /**
+ * Remove tmux's synthetic "Pane is dead (status …)" footer from a capture.
+ * It describes the pane, not the command's output, and can appear when a
+ * capture is used as a fallback after the command log is unavailable.
+ * @param {string} text - captured pane text.
+ * @returns {string} the text without the dead-pane footer.
+ */
+export function stripPaneDeadBanner(text) {
+  return String(text)
+    .split('\n')
+    .filter(line => !/^Pane is dead \(status .*\)$/.test(line))
+    .join('\n')
+}
+
+/**
  * Drop blank lines at the start and end of rendered output. A newly created
  * pane captures a screen of blank lines before its first output, and a dead
  * pane captures trailing blanks after its last; neither is model-facing content.

@@ -76,6 +76,7 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       tracker.report(error)
     }
+    const startedAt = Date.now()
     let result
     let failure
     try {
@@ -83,6 +84,7 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       failure = error
     }
+    const endedAt = Date.now()
     try {
       if (before !== undefined) {
         const after = await tmux.listPanes()
@@ -98,6 +100,8 @@ export function apply(ctx, config = {}) {
           command,
           description: typeof exec.arguments.description === 'string' ? exec.arguments.description : undefined,
           cwd: typeof cwd === 'string' ? cwd : undefined,
+          startedAt,
+          endedAt,
         }, before, after)
       }
     } catch (error) {

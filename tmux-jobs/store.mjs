@@ -8,6 +8,7 @@
  * logs/<job-id>.log        # raw pane output (or the wrapper's tee output)
  * commands/<job-id>.sh     # original command for a tmux_jobs start
  * runners/<job-id>.sh      # wrapper that records remain-on-exit and the status
+ * runners/<job-id>.started # marker written by the wrapper before the command
  * runners/<job-id>.status  # wrapper-written exit code
  * ```
  *
@@ -50,7 +51,7 @@ export function createStore({ root }) {
   /**
    * Absolute artifact paths of one job.
    * @param {string} id - job id.
-   * @returns {{ record: string, log: string, command: string, runner: string, status: string }} the paths.
+   * @returns {{ record: string, log: string, command: string, runner: string, started: string, status: string }} the paths.
    */
   function paths(id) {
     if (!isJobId(id)) throw new Error(`tmux-jobs: invalid job id ${JSON.stringify(id)}`)
@@ -59,6 +60,7 @@ export function createStore({ root }) {
       log: join(dirs.logs, `${id}.log`),
       command: join(dirs.commands, `${id}.sh`),
       runner: join(dirs.runners, `${id}.sh`),
+      started: join(dirs.runners, `${id}.started`),
       status: join(dirs.runners, `${id}.status`),
     }
   }
@@ -144,7 +146,7 @@ export function createStore({ root }) {
    */
   async function removeArtifacts(id) {
     const targets = paths(id)
-    for (const file of [targets.record, targets.log, targets.command, targets.runner, targets.status]) {
+    for (const file of [targets.record, targets.log, targets.command, targets.runner, targets.started, targets.status]) {
       try {
         await unlink(file)
       } catch (error) {
@@ -185,6 +187,21 @@ export function createStore({ root }) {
       return Number.parseInt(value, 10)
     } catch (error) {
       if (error?.code === 'ENOENT') return undefined
+      throw error
+    }
+  }
+
+  /**
+   * Whether the wrapper wrote its started marker.
+   * @param {string} id - job id.
+   * @returns {Promise<boolean>} whether the marker exists.
+   */
+  async function hasStarted(id) {
+    try {
+      await stat(paths(id).started)
+      return true
+    } catch (error) {
+      if (error?.code === 'ENOENT') return false
       throw error
     }
   }
@@ -267,6 +284,7 @@ export function createStore({ root }) {
     writeCommand,
     writeRunner,
     readStatus,
+    hasStarted,
     seedLog,
     appendLog,
     readLogTail,

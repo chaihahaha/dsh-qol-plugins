@@ -48,7 +48,8 @@ function headline(record) {
     return `Background tmux job ${record.id} (${name}) was killed.`
   }
   if (finish.kind === 'start-failed') {
-    return `Background tmux job ${record.id} could not start.`
+    const why = typeof finish.reason === 'string' && finish.reason !== '' ? ` (${finish.reason})` : ''
+    return `Background tmux job ${record.id} could not be confirmed as started${why}.`
   }
   const why = typeof finish.reason === 'string' && finish.reason !== '' ? ` (${finish.reason})` : ''
   return `Background tmux job ${record.id} (${name}) ended because its tmux pane or session closed${why}; exit status is unavailable.`
@@ -62,6 +63,9 @@ function headline(record) {
  */
 export function renderNotification(record, result = record.result ?? {}) {
   const lines = [headline(record)]
+  if (typeof record.deliverySessionId === 'string' && record.deliverySessionId !== record.ownerSessionId) {
+    lines.push(`Launched by Session: ${record.ownerSessionId}.`)
+  }
   const description = typeof record.description === 'string' ? record.description.trim() : ''
   if (description !== '' && description !== commandExcerpt(record.command ?? '')) {
     lines.push(`Description: ${description.length <= 240 ? description : `${description.slice(0, 239)}…`}`)
@@ -79,8 +83,9 @@ export function renderNotification(record, result = record.result ?? {}) {
   }
   const logPath = record.result?.logPath ?? record.output?.logPath
   const output = typeof result.outputTail === 'string' && result.outputTail !== '' ? result.outputTail : ''
+  const captureFailed = record.result?.captureFailed === true
   if (output === '') {
-    lines.push('Output: (no output was captured).')
+    if (!captureFailed) lines.push('Output: (no output was captured).')
   } else {
     const truncated = result.truncated === true
     const label = logPath === undefined
@@ -88,6 +93,16 @@ export function renderNotification(record, result = record.result ?? {}) {
       : `Output${truncated ? ' (tail; truncated)' : ''} — full log: ${logPath}:`
     lines.push(label)
     lines.push(output.replace(/\n+$/, ''))
+  }
+  if (captureFailed) {
+    const attempts = typeof record.result.captureAttempts === 'number' ? record.result.captureAttempts : undefined
+    const why = typeof record.result.captureError === 'string' && record.result.captureError !== ''
+      ? `: ${record.result.captureError}`
+      : ''
+    lines.push(
+      `Output capture failed${attempts === undefined ? '' : ` after ${attempts} attempt(s)`}${why}. ` +
+      'The tmux pane was left in place for inspection.',
+    )
   }
   lines.push(
     `The job is no longer running. Continue your earlier work; use tmux_jobs with action "output" and job_id "${record.id}" for more, or "kill" only if a live process remains.`,
@@ -116,9 +131,10 @@ export function renderOutputResult(record, text, options = {}) {
   const header = `tmux job ${record.id} (${name}) — ${state}`
   const logPath = record.result?.logPath ?? record.output?.logPath
   const body = text === '' ? '(no output captured yet)' : text.replace(/\n+$/, '')
-  const suffix = options.truncated === true
+  const captureFailed = record.result?.captureFailed === true
+  const suffix = (options.truncated === true
     ? `\n[output truncated${logPath === undefined ? '' : `; full log: ${logPath}`}]`
-    : ''
+    : '') + (captureFailed ? '\n[output capture failed; output may be incomplete]' : '')
   return `${header}\n${body}${suffix}`
 }
 

@@ -7,10 +7,10 @@ import { isAbsolute, resolve } from 'node:path'
 import { renderOutputResult } from './notice.mjs'
 
 /** Actions accepted by the tool. */
-const ACTIONS = new Set(['start', 'list', 'output', 'kill'])
+const ACTIONS = new Set(['start', 'list', 'output', 'kill', 'retarget'])
 
 /** Fields the parameter schema advertises. */
-const FIELDS = new Set(['action', 'command', 'description', 'name', 'cwd', 'job_id', 'max_bytes'])
+const FIELDS = new Set(['action', 'command', 'description', 'name', 'cwd', 'job_id', 'max_bytes', 'target_session_id'])
 
 /** Model-facing parameter schema. */
 const PARAMETERS = {
@@ -19,8 +19,8 @@ const PARAMETERS = {
   properties: {
     action: {
       type: 'string',
-      enum: ['start', 'list', 'output', 'kill'],
-      description: 'Operation: "start" runs a command in a detached tmux session, "list" shows tracked jobs, "output" reads a job log, "kill" stops a running job.',
+      enum: ['start', 'list', 'output', 'kill', 'retarget'],
+      description: 'Operation: "start" runs a command in a detached tmux session, "list" shows tracked jobs, "output" reads a job log, "kill" stops a running job, "retarget" changes which Session receives the completion notice.',
     },
     command: {
       type: 'string',
@@ -40,7 +40,11 @@ const PARAMETERS = {
     },
     job_id: {
       type: 'string',
-      description: 'Job id returned by "start", "list", or a completion notice. Required for "output" and "kill".',
+      description: 'Job id returned by "start", "list", or a completion notice. Required for "output", "kill", and "retarget".',
+    },
+    target_session_id: {
+      type: 'string',
+      description: 'Session that should receive this job\'s completion notice instead of the launching Session. Optional for "start"; for "retarget" omit it to restore the default target. The target must exist, not be archived, and not be a subagent Session.',
     },
     max_bytes: {
       type: 'integer',
@@ -66,7 +70,7 @@ export function readRequest(raw) {
   }
   const action = args.action
   if (typeof action !== 'string' || !ACTIONS.has(action)) {
-    throw new Error('action must be one of "start", "list", "output", "kill"')
+    throw new Error('action must be one of "start", "list", "output", "kill", "retarget"')
   }
   const request = { action }
   if (action === 'start') {
@@ -86,6 +90,12 @@ export function readRequest(raw) {
       if (typeof args.cwd !== 'string' || args.cwd.trim() === '') throw new Error('cwd must be a non-empty string')
       request.cwd = args.cwd
     }
+    if (args.target_session_id !== undefined) {
+      if (typeof args.target_session_id !== 'string' || args.target_session_id.trim() === '') {
+        throw new Error('target_session_id must be a non-empty Session id')
+      }
+      request.target_session_id = args.target_session_id.trim()
+    }
     return request
   }
   if (action === 'list') return request
@@ -93,6 +103,12 @@ export function readRequest(raw) {
     throw new Error(`job_id is required for action ${JSON.stringify(action)}`)
   }
   request.job_id = args.job_id.trim()
+  if (action === 'retarget' && args.target_session_id !== undefined) {
+    if (typeof args.target_session_id !== 'string' || args.target_session_id.trim() === '') {
+      throw new Error('target_session_id must be a non-empty Session id')
+    }
+    request.target_session_id = args.target_session_id.trim()
+  }
   if (action === 'output' && args.max_bytes !== undefined) {
     if (!Number.isSafeInteger(args.max_bytes) || args.max_bytes < 1) {
       throw new Error('max_bytes must be a positive integer')
@@ -152,7 +168,9 @@ function renderRow(record) {
   const id = record.id
   const name = record.tmux?.sessionName ?? 'tmux'
   let state
-  if (record.state !== 'finished') {
+  if (record.state === 'starting') {
+    state = 'starting'
+  } else if (record.state !== 'finished') {
     state = 'running'
   } else if (record.finish?.kind === 'exited') {
     state = typeof record.finish.exitCode === 'number' ? `finished (exit ${record.finish.exitCode})` : 'finished (exit unknown)'
@@ -176,7 +194,9 @@ function renderRow(record) {
   const label = (typeof record.description === 'string' && record.description.trim() !== '')
     ? record.description.trim()
     : String(record.command ?? '').split('\n')[0].slice(0, 120)
-  return `${id}\t${state}\t${notice}\t${name}\t${started}\t${label}`
+  const owner = record.ownerSessionId
+  const target = record.deliverySessionId ?? record.ownerSessionId
+  return `${id}\t${state}\t${notice}\t${name}\t${owner}\t${target}\t${started}\t${label}`
 }
 
 /**
@@ -191,7 +211,7 @@ function renderRow(record) {
 export function createTool({ ctx, config, tracker }) {
   return {
     name: 'tmux_jobs',
-    description: 'Run and manage durable background commands in detached tmux sessions. A job started here survives a DeepSeek Harness restart, and the launching Session receives its result at its next step (or is woken if idle) when the pane process exits or the tmux session closes. A tmux session you start from the bash tool is tracked automatically too. Use action "start" for work that must outlive the Harness, "list" to see jobs, "output" to read a job log, and "kill" to stop a running job. Prefer this over a process-local background bash job when the command must survive a restart.',
+    description: 'Run and manage durable background commands in detached tmux sessions. A job started here survives a DeepSeek Harness restart, and the launching Session receives its result at its next step (or is woken if idle) when the pane process exits or the tmux session closes. A tmux session you start from the bash tool is tracked automatically too. Use action "start" for work that must outlive the Harness, "list" to see jobs, "output" to read a job log, "kill" to stop a running job, and "retarget" to send the completion notice to another Session. Prefer this over a process-local background bash job when the command must survive a restart.',
     parameters: PARAMETERS,
     output: {
       schema: { type: 'string' },
@@ -218,10 +238,15 @@ export function createTool({ ctx, config, tracker }) {
           description: request.description,
           name: request.name,
           cwd,
+          targetSessionId: request.target_session_id,
         })
+        const targetLine = record.deliverySessionId === undefined
+          ? 'Completion notice target: this Session.'
+          : `Completion notice target: Session ${record.deliverySessionId} (instead of this Session).`
         return [
           `Started tmux job ${record.id} in tmux session "${record.tmux.sessionName}" (pane ${record.tmux.paneId}).`,
-          'It runs detached. This Session will receive its result at the next step (or start a turn if idle) when the process exits or the tmux session closes, even after a Harness restart.',
+          'It runs detached. The target Session receives the result at its next step (or starts a turn if idle) when the process exits or the tmux session closes, even after a Harness restart.',
+          targetLine,
           `Output log: ${record.output.logPath}`,
           'Use tmux_jobs action "output" with this job_id to read output while it runs, or "kill" to stop it.',
         ].join('\n')
@@ -230,7 +255,7 @@ export function createTool({ ctx, config, tracker }) {
         const jobs = tracker.listJobs(identity.sessionId, config.listLimit)
         if (jobs.length === 0) return 'No tracked tmux jobs for this Session.'
         return [
-          'Tracked tmux jobs (newest first; columns: job_id, state, notice, tmux session, started, label):',
+          'Tracked tmux jobs (newest first; columns: job_id, state, notice, tmux session, owner, target, started, label):',
           ...jobs.map(renderRow),
         ].join('\n')
       }
@@ -242,6 +267,15 @@ export function createTool({ ctx, config, tracker }) {
         const budget = Math.min(request.max_bytes ?? config.inlineOutputBytes, config.toolOutputMaxBytes)
         const output = await tracker.readOutput(record, budget)
         return renderOutputResult(record, output.text, { truncated: output.truncated })
+      }
+      if (request.action === 'retarget') {
+        const updated = await tracker.retargetJob(record, request.target_session_id, identity.sessionId)
+        return updated.deliverySessionId === undefined
+          ? `Completion notice for tmux job ${updated.id} uses the default target (the launching Session, or its parent when the launching Session is no longer live).`
+          : `Completion notice for tmux job ${updated.id} will be delivered to Session ${updated.deliverySessionId}.`
+      }
+      if (record.state === 'starting') {
+        throw new Error(`tmux job "${record.id}" is still starting; retry after it is adopted`)
       }
       if (record.state !== 'running') {
         const output = await tracker.readOutput(record, config.inlineOutputBytes)

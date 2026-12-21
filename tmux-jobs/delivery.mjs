@@ -119,6 +119,15 @@ export function createDelivery({ ctx, config }) {
     }
   }
 
+  /**
+   * Whether a Session header identifies a subagent-owned (non-continuable) Session.
+   * @param {object | undefined} header - Session header.
+   * @returns {boolean} whether the Session belongs to subagent routing.
+   */
+  function isSubagentSession(header) {
+    return header?.origin === 'subagent' || (typeof header?.delegationDepth === 'number' && header.delegationDepth > 0)
+  }
+
   /** @returns {boolean} whether the Workspace registry lists this Session as archived. */
   function archived(sessionId) {
     try {
@@ -159,16 +168,60 @@ export function createDelivery({ ctx, config }) {
   }
 
   /**
+   * Validate a Session that an explicit notice should target.
+   * @param {string} sessionId - candidate target Session id.
+   * @returns {Promise<{ ok: boolean, error?: string }>} whether the Session exists and can receive a notice.
+   */
+  async function validateTarget(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+      return { ok: false, error: 'target Session id must be a non-empty string' }
+    }
+    const target = sessionId.trim()
+    if (archived(target)) return { ok: false, error: `target Session "${target}" is archived` }
+    const live = liveAgent(target)
+    if (live !== undefined) {
+      if (isSubagentSession(live.session?.header)) {
+        return { ok: false, error: `target Session "${target}" belongs to subagent routing` }
+      }
+      return { ok: true }
+    }
+    const persistence = ctx.get('sessionPersistence')
+    if (persistence === undefined || typeof persistence.stat !== 'function') {
+      return { ok: false, error: 'Session persistence is unavailable, so the target Session cannot be validated' }
+    }
+    let stored
+    try {
+      stored = await persistence.stat(target)
+    } catch (error) {
+      return { ok: false, error: `target Session "${target}" cannot be inspected: ${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (stored === undefined) return { ok: false, error: `target Session "${target}" does not exist` }
+    if (isSubagentSession(stored.header)) {
+      return { ok: false, error: `target Session "${target}" belongs to subagent routing` }
+    }
+    return { ok: true }
+  }
+
+  /**
    * Choose the Session that should receive the notice.
    *
-   * A live owner always wins, even a subagent that is still running. A
-   * subagent owner that is no longer live falls back to its parent Session,
-   * because subagent identities are not resumable through the Session
-   * controller. Every other owner is resolvable by id.
+   * An explicit redirect target wins. Otherwise a live owner always wins, even
+   * a subagent that is still running. A subagent owner that is no longer live
+   * falls back to its parent Session, because subagent identities are not
+   * resumable through the Session controller. Every other owner is resolvable
+   * by id.
    * @param {object} record - finished job record.
    * @returns {Promise<object>} the resolution outcome plus its target Session id.
    */
   async function chooseTarget(record) {
+    if (typeof record.deliverySessionId === 'string' && record.deliverySessionId !== '') {
+      const targetId = record.deliverySessionId
+      if (archived(targetId)) {
+        return { ok: false, permanent: true, error: `target Session "${targetId}" is archived`, sessionId: targetId }
+      }
+      const resolved = await resolveAgent(targetId)
+      return { ...resolved, sessionId: resolved.sessionId ?? targetId }
+    }
     const ownerId = record.ownerSessionId
     if (archived(ownerId)) {
       return { ok: false, permanent: true, error: `Session "${ownerId}" is archived`, sessionId: ownerId }
@@ -246,5 +299,5 @@ export function createDelivery({ ctx, config }) {
     return { status: 'delivered' }
   }
 
-  return { attempt }
+  return { attempt, validateTarget }
 }
