@@ -239,6 +239,20 @@ export function createStore({ root }) {
   }
 
   /**
+   * Replace one log atomically, used when final pane capture is the only
+   * complete output source because live pipe capture never attached.
+   * @param {string} id - job id.
+   * @param {string} text - complete replacement text.
+   * @returns {Promise<void>} completion.
+   */
+  async function writeLog(id, text) {
+    const target = paths(id).log
+    const temporary = `${target}.tmp-${process.pid}-${randomUUID()}`
+    await writeFile(temporary, text, { encoding: 'utf8', mode: 0o600 })
+    await rename(temporary, target)
+  }
+
+  /**
    * Read the last bytes of one log without buffering the whole file.
    * @param {string} id - job id.
    * @param {number} maxBytes - byte budget.
@@ -287,6 +301,7 @@ export function createStore({ root }) {
     hasStarted,
     seedLog,
     appendLog,
+    writeLog,
     readLogTail,
   }
 }

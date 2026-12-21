@@ -65,8 +65,10 @@ test('tmux adapter creates, logs, captures, and reports pane exit', async t => {
   assert.match(await tmux.paneStartCommand(created.pane.paneId) ?? '', /sleep 0\.3/)
 
   assert.equal(await tmux.setRemainOnExit(created.pane.paneId), true)
+  assert.equal((await tmux.panePipeStatus(created.pane.paneId)).piped, false)
   const log = join(root, 'out.log')
   assert.equal(await tmux.pipePane(created.pane.paneId, log), true)
+  assert.equal((await tmux.panePipeStatus(created.pane.paneId)).piped, true)
 
   const dead = await waitDead(tmux, created.pane.paneId)
   assert.ok(dead, 'pane should remain dead after its process exits')

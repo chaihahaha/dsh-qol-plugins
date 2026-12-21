@@ -281,6 +281,18 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
   }
 
   /**
+   * Whether an auto-adopted track still needs a live pipe attempt.
+   * @param {object} record - job record.
+   * @returns {boolean} whether preparation should run again.
+   */
+  function needsPreparation(record) {
+    if (record.output?.mode === 'tee') return false
+    return record.output?.pipeStarted !== true
+      && record.output?.pipeSkipped !== true
+      && record.output?.pipeExhausted !== true
+  }
+
+  /**
    * Keep an adopted pane after death, seed its scrollback, and start capturing
    * the live stream. Every step is idempotent so a restart can retry it.
    * @param {object} record - running job record.
@@ -307,10 +319,55 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         }
         record.output = { ...record.output, seeded: true }
       }
-      if (record.output?.pipeStarted !== true) {
+      if (record.output?.pipeStarted !== true
+        && record.output?.pipeSkipped !== true
+        && record.output?.pipeExhausted !== true) {
         const logPath = record.output?.logPath ?? store.paths(record.id).log
-        const started = await tmux.pipePane(record.tmux.paneId, logPath)
-        record.output = { ...record.output, pipeStarted: started, logPath }
+        const status = await tmux.panePipeStatus(record.tmux.paneId)
+        if (status.ok !== true) {
+          const attempts = (record.output?.pipeAttempts ?? 0) + 1
+          record.output = { ...record.output, logPath, pipeAttempts: attempts, pipeLastError: status.error }
+          if (attempts > config.pipeRetryLimit) {
+            record.output = { ...record.output, pipeExhausted: true }
+            record.preparedAt = Date.now()
+          }
+          await persist(record)
+          warnThrottled(`pipe-status:${record.id}`, `could not inspect the live pipe state for job ${record.id}: ${status.error}`)
+          return
+        }
+        if (status.piped === true) {
+          record.output = {
+            ...record.output,
+            logPath,
+            pipeSkipped: true,
+            pipeLastError: 'the pane already has a pipe',
+          }
+          record.preparedAt = Date.now()
+          await persist(record)
+          warnThrottled(`pipe-existing:${record.id}`, `job ${record.id} shares a pane that already has a pipe; using final pane capture instead`)
+          return
+        }
+        let started = await tmux.pipePane(record.tmux.paneId, logPath)
+        if (started) {
+          const after = await tmux.panePipeStatus(record.tmux.paneId)
+          if (after.ok === true) started = after.piped === true
+        }
+        if (started) {
+          record.output = { ...record.output, pipeStarted: true, pipeAttempts: 0, logPath }
+          delete record.output.pipeLastError
+        } else {
+          const attempts = (record.output?.pipeAttempts ?? 0) + 1
+          record.output = { ...record.output, pipeAttempts: attempts, pipeLastError: 'tmux pipe-pane failed', logPath }
+          if (attempts > config.pipeRetryLimit) {
+            record.output = { ...record.output, pipeExhausted: true }
+            record.preparedAt = Date.now()
+            warnThrottled(`pipe-exhausted:${record.id}`, `live pipe capture for job ${record.id} failed ${attempts} times; using final pane capture instead`)
+          } else {
+            warnThrottled(`pipe-retry:${record.id}`, `live pipe capture for job ${record.id} failed (attempt ${attempts}); retrying`)
+          }
+          await persist(record)
+          return
+        }
       }
       record.preparedAt = Date.now()
       await persist(record)
@@ -340,9 +397,14 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
 
   /**
    * Capture a job's final output from its log and, when necessary, its pane.
+   *
+   * A live pipe is trusted only after it started. When it never started, the
+   * seeded log is an early snapshot, so the final pane capture is authoritative
+   * even when the seed is non-empty. A capture failure then retries instead of
+   * silently settling with the snapshot.
    * @param {object} record - job record.
    * @param {{ pane?: object }} outcome - terminal outcome.
-   * @returns {Promise<{ ok: boolean, output: string, truncated: boolean, error?: string }>} collected output.
+   * @returns {Promise<{ ok: boolean, output: string, truncated: boolean, source: string, pipeUnavailable: boolean, error?: string }>} collected output.
    */
   async function collectOutput(record, outcome) {
     let raw = ''
@@ -355,10 +417,14 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     } catch (error) {
       readError = error
     }
+    const tee = record.output?.mode === 'tee'
+    const pipeTrusted = !tee && record.output?.pipeStarted === true
+    const pipeUnavailable = !tee && record.output?.pipeStarted !== true
     let output = normalizeTerminal(raw)
+    let source = output.trim() === '' ? 'empty' : 'log'
     let captureError
-    const pipeTrusted = record.output?.mode !== 'tee' && record.output?.pipeStarted === true
-    const needsCapture = output.trim() === '' && (!pipeTrusted || readError !== undefined)
+    const needsCapture = readError !== undefined
+      || (!pipeTrusted && (tee ? output.trim() === '' : true))
     if (needsCapture) {
       const pane = outcome.pane ?? await currentPane(record)
       if (pane !== undefined) {
@@ -367,6 +433,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
           const normalized = normalizeTerminal(stripPaneDeadBanner(captured))
           if (normalized.trim() !== '') {
             output = normalized
+            source = 'capture'
             logTruncated = false
           }
         } else {
@@ -379,13 +446,22 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         ok: false,
         output: '',
         truncated: logTruncated,
+        source,
+        pipeUnavailable,
         error: `could not read the output log: ${errorText(readError)}`,
       }
     }
-    if (captureError !== undefined && output.trim() === '') {
-      return { ok: false, output: '', truncated: logTruncated, error: captureError }
+    if (captureError !== undefined && (output.trim() === '' || (!pipeTrusted && !tee))) {
+      return {
+        ok: false,
+        output,
+        truncated: logTruncated,
+        source,
+        pipeUnavailable,
+        error: captureError,
+      }
     }
-    return { ok: true, output, truncated: logTruncated }
+    return { ok: true, output, truncated: logTruncated, source, pipeUnavailable }
   }
 
   /**
@@ -515,11 +591,22 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
 
       const bounded = tailBytes(trimBlankEdges(collection.output ?? ''), config.inlineOutputBytes)
       const logPath = record.output?.logPath ?? store.paths(record.id).log
+      if (collection.source === 'capture'
+        && (record.output?.mode === 'tee' || record.output?.pipeStarted !== true)) {
+        try {
+          // A final pane capture supersedes the early seed when no live pipe
+          // exists, so the durable log reflects what the notice reports.
+          await store.writeLog(record.id, collection.output)
+        } catch (error) {
+          warnThrottled(`log-write:${record.id}`, `could not store the final capture of job ${record.id}: ${errorText(error)}`)
+        }
+      }
       const result = {
         outputTail: bounded.text,
         truncated: bounded.truncated || collection.truncated === true,
         logPath,
         capturedAt: now,
+        ...(collection.pipeUnavailable === true && !captureFailed ? { livePipeUnavailable: true } : {}),
         ...(captureFailed ? {
           captureFailed: true,
           captureAttempts: attempts,
@@ -674,7 +761,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
                 await finishRecord(record, { kind: 'exited', exitCode: pane.deadStatus, pane })
                 continue
               }
-              if (record.preparedAt === undefined || record.preparedAt === null) {
+              if (record.preparedAt === undefined || record.preparedAt === null || needsPreparation(record)) {
                 await prepareRecord(record, pane)
               }
             }

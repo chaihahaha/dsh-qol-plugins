@@ -118,6 +118,13 @@ current scrollback, and starts `pipe-pane` to append future output. The pane
 then stays dead after its process exits so its exit status and final output are
 still readable—even if the Harness was down at that moment.
 
+`pipe-pane -o` behaves as a toggle when a pipe already exists, so the plugin
+first checks `#{pane_pipe}`. It never touches a pane that the user (or another
+tool) already pipes; such a pane falls back to final pane scrollback capture.
+A failed `pipe-pane` is retried on later watcher passes up to
+`pipeRetryLimit`; if it still never attaches, the final pane capture becomes
+the authoritative output and replaces the early seed in the durable log.
+
 ## Surviving a Harness restart
 
 State lives under `$DSH_HOME/tmux_jobs`:
@@ -150,10 +157,13 @@ forever.
 
 ### Failure handling
 
-- **Output capture retries.** A failed log read or pane capture is retried on
-  later watcher passes up to `outputRetryLimit` times. After the limit the job
-  still settles: the notice reports the capture failure, and the pane is left
-  in place (not closed) for inspection.
+- **Output capture retries.** A failed live pipe attach is retried up to
+  `pipeRetryLimit` times. A failed final log read or pane capture is retried up
+  to `outputRetryLimit` times. If the live pipe never attaches but final pane
+  capture works, the captured text replaces the early seed in the log and the
+  notice notes that output came from scrollback (which may be incomplete). If
+  final capture also fails after its limit, the notice reports the capture
+  failure and the pane is left in place for inspection.
 - **Kill verification.** `kill` first asks tmux to kill the pane, then verifies
   that the pane is gone or dead and that the pane's process group is gone. If
   not, it sends SIGTERM and then SIGKILL to the process group. The tool reports
@@ -181,6 +191,7 @@ Every field is optional and validated at load; an invalid value fails loudly.
 | `inlineOutputBytes` | `8192` | Output tail stored in a completion notice and the default `output` bound. |
 | `toolOutputMaxBytes` | `262144` | Upper bound for one `tmux_jobs` `output` result. |
 | `pipeSettleMs` | `150` | Wait after pane exit for `pipe-pane` to flush before reading the log. |
+| `pipeRetryLimit` | `5` | Retries after a failed live `pipe-pane` attach before falling back to final pane capture. |
 | `outputRetryLimit` | `3` | Output-capture retries after the first failed attempt before settling with a capture-failed notice. |
 | `killGraceMs` | `200` | Wait after each kill step before checking the pane and process group again. |
 | `startingGraceMs` | `5000` | Time to wait for a crashed `start`'s session before settling it as `start-failed`. |
@@ -206,12 +217,16 @@ Every field is optional and validated at load; an invalid value fails loudly.
   `remain-on-exit on`, and the plugin closes the dead pane after capturing its
   final output. A pane that already had its own `pipe-pane` keeps that pipe;
   only its scrollback is captured.
-- **Logs are append-only and not pruned.** A long-running job's
-  `logs/<job-id>.log` grows with its output. Delete old files under
-  `$DSH_HOME/tmux_jobs` to reclaim space; finished notifications are done and
-  records are inert.
+- **Logs grow and are not pruned.** A long-running job's
+  `logs/<job-id>.log` grows with its output. When live pipe capture never
+  attached, the final pane capture replaces the early seed. Delete old files
+  under `$DSH_HOME/tmux_jobs` to reclaim space; finished notifications are done
+  and records are inert.
 - **A pane is the unit of tracking.** Killing a session with several panes can
   produce one notice per tracked pane.
+- **A pane with an existing user pipe is not disturbed.** The plugin uses final
+  scrollback capture for it and notes that live pipe capture was not attached;
+  output beyond tmux's history limit may be unavailable to the plugin.
 - **Only the pane process is the process.** For a session created with
   `tmux new-session -d -s x 'command'`, that is the command. In an interactive
   shell session, the tracked pane process is the shell; a command sent into it

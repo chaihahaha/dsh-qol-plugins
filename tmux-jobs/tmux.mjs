@@ -112,6 +112,7 @@ function isNoServer(text) {
  *   capturePane: (paneId: string, lines: number) => Promise<string | undefined>,
  *   paneStartCommand: (paneId: string) => Promise<string | undefined>,
  *   pipePane: (paneId: string, logPath: string) => Promise<boolean>,
+ *   panePipeStatus: (paneId: string) => Promise<{ ok: boolean, piped?: boolean, error?: string }>,
  *   setRemainOnExit: (target: string) => Promise<boolean>,
  *   killPane: (paneId: string) => Promise<boolean>,
  *   bin: string,
@@ -258,14 +259,35 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
   }
 
   /**
-   * Pipe pane output into an append-only log. `-o` leaves an existing pipe alone.
+   * Whether a pane already has a pipe process.
+   *
+   * `pipe-pane -o` is a toggle in practice: with an existing pipe it closes
+   * that pipe. The caller must check this first and never call `pipePane` for a
+   * pane that already has one.
+   * @param {string} paneId - tmux pane id (`%N`).
+   * @returns {Promise<{ ok: boolean, piped?: boolean, error?: string }>} the reading.
+   */
+  async function panePipeStatus(paneId) {
+    const result = await run(['display-message', '-p', '-t', paneId, '#{pane_pipe}'])
+    if (!result.ok) {
+      return { ok: false, error: result.stderr.trim() || result.error?.message || 'tmux display-message failed' }
+    }
+    return { ok: true, piped: result.stdout.trim() === '1' }
+  }
+
+  /**
+   * Start piping pane output into an append-only log.
+   *
+   * This intentionally does not pass `-o`: the caller has already checked that
+   * the pane has no pipe. A concurrent pipe creation is a narrow race, but the
+   * alternative (`-o` against an existing pipe) closes the existing pipe.
    * @param {string} paneId - tmux pane id (`%N`).
    * @param {string} logPath - absolute log file path.
    * @returns {Promise<boolean>} whether tmux accepted the pipe command.
    */
   async function pipePane(paneId, logPath) {
     const command = `cat >> ${shellQuote(logPath)}`
-    const result = await run(['pipe-pane', '-o', '-t', paneId, command])
+    const result = await run(['pipe-pane', '-t', paneId, command])
     return result.ok
   }
 
@@ -289,5 +311,5 @@ export function createTmux({ bin = 'tmux', socket, env = process.env, timeoutMs 
     return result.ok
   }
 
-  return { listPanes, newSession, capturePane, paneStartCommand, pipePane, setRemainOnExit, killPane, bin }
+  return { listPanes, newSession, capturePane, paneStartCommand, pipePane, panePipeStatus, setRemainOnExit, killPane, bin }
 }

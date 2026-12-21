@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveConfig } from '../config.mjs'
@@ -357,4 +357,120 @@ test('a starting record with no surviving pane becomes a start-failed notice aft
   const finished = second.findJob('S1', id)
   assert.equal(finished.finish.kind, 'start-failed')
   assert.match(finished.finish.reason, /not found after the Harness restarted/)
+})
+
+test('a transient pipe-pane failure is retried and later output is captured', async t => {
+  const setupState = await setup(t)
+  if (setupState === undefined) return
+  const { tracker, tmux, root } = setupState
+  const before = await tmux.listPanes()
+  const created = await tmux.newSession({
+    name: 'pipe-retry-session',
+    cwd: root,
+    shellCommand: 'sleep 0.8; echo late-pipe-output; sleep 0.6',
+  })
+  assert.equal(created.ok, true)
+  const after = await tmux.listPanes()
+  let pipeCalls = 0
+  const realPipePane = tmux.pipePane.bind(tmux)
+  tmux.pipePane = async (...args) => {
+    pipeCalls += 1
+    if (pipeCalls === 1) return false
+    return realPipePane(...args)
+  }
+  await tracker.adoptShellCall({
+    ownerSessionId: 'S4',
+    command: "tmux new-session -d -s pipe-retry-session 'sleep 0.8; echo late-pipe-output'",
+    description: 'transient pipe failure',
+    cwd: root,
+  }, before, after)
+  const adopted = tracker.listJobs('S4', 10)[0]
+  assert.ok(adopted)
+  await waitFor(() => {
+    const current = tracker.findJob('S4', adopted.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = tracker.findJob('S4', adopted.id)
+  assert.equal(pipeCalls >= 2, true)
+  assert.equal(finished.output.pipeStarted, true)
+  assert.match(finished.result.outputTail, /late-pipe-output/)
+  assert.equal(finished.result.livePipeUnavailable, undefined)
+})
+
+test('when pipe-pane never starts, final pane capture replaces the seeded log', async t => {
+  const setupState = await setup(t, { pipeRetryLimit: 0 })
+  if (setupState === undefined) return
+  const { tracker, tmux, root, store } = setupState
+  const before = await tmux.listPanes()
+  const created = await tmux.newSession({
+    name: 'pipe-never-session',
+    cwd: root,
+    shellCommand: "printf 'early-seed-output\\n'; sleep 0.5; printf 'late-final-output\\n'; sleep 0.5",
+  })
+  assert.equal(created.ok, true)
+  await sleep(200)
+  const after = await tmux.listPanes()
+  tmux.pipePane = async () => false
+  await tracker.adoptShellCall({
+    ownerSessionId: 'S5',
+    command: "tmux new-session -d -s pipe-never-session 'printf early; sleep 0.5; printf late'",
+    description: 'pipe never starts',
+    cwd: root,
+  }, before, after)
+  const adopted = tracker.listJobs('S5', 10)[0]
+  assert.ok(adopted)
+  await waitFor(() => {
+    const current = tracker.findJob('S5', adopted.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = tracker.findJob('S5', adopted.id)
+  assert.equal(finished.output.pipeExhausted, true)
+  assert.equal(finished.result.livePipeUnavailable, true)
+  assert.match(finished.result.outputTail, /late-final-output/)
+  assert.match(finished.notification.text, /Live output pipe was not attached/)
+  const log = await store.readLogTail(finished.id, 4096)
+  assert.match(log.text, /late-final-output/)
+})
+
+test('an existing user pipe is preserved and final output still reaches the plugin log', async t => {
+  const setupState = await setup(t)
+  if (setupState === undefined) return
+  const { tracker, tmux, root, store } = setupState
+  const before = await tmux.listPanes()
+  const created = await tmux.newSession({
+    name: 'user-pipe-session',
+    cwd: root,
+    shellCommand: 'sleep 0.5; echo user-pipe-output; sleep 0.8',
+  })
+  assert.equal(created.ok, true)
+  const userLog = join(root, 'user-pipe.log')
+  assert.equal(await tmux.pipePane(created.pane.paneId, userLog), true)
+  await sleep(100)
+  assert.equal((await tmux.panePipeStatus(created.pane.paneId)).piped, true)
+  const after = await tmux.listPanes()
+  let ourPipeCalls = 0
+  const realPipePane = tmux.pipePane.bind(tmux)
+  tmux.pipePane = async (...args) => {
+    ourPipeCalls += 1
+    return realPipePane(...args)
+  }
+  await tracker.adoptShellCall({
+    ownerSessionId: 'S6',
+    command: "tmux new-session -d -s user-pipe-session 'sleep 0.5; echo user-pipe-output'",
+    description: 'pane already piped by the user',
+    cwd: root,
+  }, before, after)
+  const adopted = tracker.listJobs('S6', 10)[0]
+  assert.ok(adopted)
+  await waitFor(() => {
+    const current = tracker.findJob('S6', adopted.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = tracker.findJob('S6', adopted.id)
+  assert.equal(ourPipeCalls, 0)
+  assert.equal(finished.output.pipeSkipped, true)
+  assert.equal(finished.output.pipeStarted, false)
+  assert.match(finished.result.outputTail, /user-pipe-output/)
+  assert.match(await readFile(userLog, 'utf8'), /user-pipe-output/)
+  assert.match((await store.readLogTail(finished.id, 4096)).text, /user-pipe-output/)
 })

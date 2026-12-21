@@ -103,6 +103,11 @@ export function renderNotification(record, result = record.result ?? {}) {
       `Output capture failed${attempts === undefined ? '' : ` after ${attempts} attempt(s)`}${why}. ` +
       'The tmux pane was left in place for inspection.',
     )
+  } else if (record.result?.livePipeUnavailable === true) {
+    lines.push(
+      'Live output pipe was not attached (the pane already had one, or pipe-pane kept failing); ' +
+      'output is the final pane scrollback and may be incomplete.',
+    )
   }
   lines.push(
     `The job is no longer running. Continue your earlier work; use tmux_jobs with action "output" and job_id "${record.id}" for more, or "kill" only if a live process remains.`,
@@ -132,9 +137,11 @@ export function renderOutputResult(record, text, options = {}) {
   const logPath = record.result?.logPath ?? record.output?.logPath
   const body = text === '' ? '(no output captured yet)' : text.replace(/\n+$/, '')
   const captureFailed = record.result?.captureFailed === true
+  const livePipeUnavailable = record.result?.livePipeUnavailable === true && !captureFailed
   const suffix = (options.truncated === true
     ? `\n[output truncated${logPath === undefined ? '' : `; full log: ${logPath}`}]`
     : '') + (captureFailed ? '\n[output capture failed; output may be incomplete]' : '')
+    + (livePipeUnavailable ? '\n[live output pipe was not attached; output is pane scrollback and may be incomplete]' : '')
   return `${header}\n${body}${suffix}`
 }
 
