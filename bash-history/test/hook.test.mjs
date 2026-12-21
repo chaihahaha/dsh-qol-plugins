@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const HOOK_DIRECTORY = fileURLToPath(new URL('../hook/', import.meta.url))
+const PYTHON = spawnSync('python3', ['--version'], { encoding: 'utf8' }).status === 0
+  ? 'python3'
+  : undefined
+const SKIP = PYTHON === undefined ? 'python3 is not installed' : false
+
+let workspace
+
+before(async () => {
+  workspace = await mkdtemp(join(tmpdir(), 'bash-history-hook-'))
+})
+
+after(async () => {
+  await rm(workspace, { recursive: true, force: true })
+})
+
+/**
+ * Run one Python program with the hook on `PYTHONPATH`.
+ * @param {string} code - program text.
+ * @param {{ cwd?: string, trace?: string, args?: string[] }} [options] - working
+ *   directory, trace file, and interpreter flags.
+ * @returns {Promise<{ status: number | null, stderr: string }>} the outcome.
+ */
+function runPython(code, options = {}) {
+  const env = { ...process.env, PYTHONPATH: HOOK_DIRECTORY }
+  if (options.trace !== undefined) env.DSH_TRACE_FILE = options.trace
+  else Reflect.deleteProperty(env, 'DSH_TRACE_FILE')
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawnSync(PYTHON, [...options.args ?? [], '-c', code], {
+      cwd: options.cwd,
+      env,
+      encoding: 'utf8',
+    })
+    if (child.error !== undefined) rejectRun(child.error)
+    else resolveRun({ status: child.status, stderr: child.stderr })
+  })
+}
+
+/**
+ * Read the paths a trace file reports.
+ * @param {string} path - trace file path.
+ * @returns {Promise<string[]>} the reported paths.
+ */
+async function tracePaths(path) {
+  const text = await readFile(path, 'utf8')
+  return text.trim().split('\n').filter(line => line !== '').map(line => JSON.parse(line).p)
+}
+
+test('reports the exact files a Python program writes', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'writes-')))
+  const trace = join(workspace, 'writes.jsonl')
+  const code = [
+    'import os, pathlib',
+    'os.makedirs("ckpt", exist_ok=True)',
+    'for i in range(2):',
+    '    open(f"ckpt/step_{i}.pt", "w").write("x")',
+    'pathlib.Path("runs/exp1").mkdir(parents=True, exist_ok=True)',
+    'pathlib.Path("runs/exp1/log.txt").write_text("hi")',
+  ].join('\n')
+  const { status } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0)
+  const paths = await tracePaths(trace)
+  for (const expected of [
+    join(project, 'ckpt'),
+    join(project, 'ckpt', 'step_0.pt'),
+    join(project, 'ckpt', 'step_1.pt'),
+    join(project, 'runs', 'exp1', 'log.txt'),
+  ]) {
+    assert.ok(paths.includes(expected), `expected ${expected} in ${JSON.stringify(paths)}`)
+  }
+})
+
+test('resolves a relative write against the directory the program changed to', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'chdir-')))
+  const nested = join(project, 'nested')
+  await mkdir(nested)
+  const trace = join(workspace, 'chdir.jsonl')
+  const { status } = await runPython('import os\nos.chdir("nested")\nopen("out.txt", "w").write("x")', { cwd: project, trace })
+  assert.equal(status, 0)
+  assert.deepEqual(await tracePaths(trace), [join(nested, 'out.txt')])
+})
+
+test('reports a rename destination and a move destination', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'rename-')))
+  const trace = join(workspace, 'rename.jsonl')
+  const code = [
+    'import os, shutil',
+    'open("a.txt", "w").write("x")',
+    'os.rename("a.txt", "b.txt")',
+    'shutil.move("b.txt", "c.txt")',
+  ].join('\n')
+  const { status } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0)
+  const paths = await tracePaths(trace)
+  assert.ok(paths.includes(join(project, 'b.txt')))
+  assert.ok(paths.includes(join(project, 'c.txt')))
+})
+
+test('ignores a file the program only reads', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'read-')))
+  await writeFile(join(project, 'input.txt'), 'data')
+  const trace = join(workspace, 'read.jsonl')
+  const { status } = await runPython('print(open("input.txt").read())', { cwd: project, trace })
+  assert.equal(status, 0)
+  assert.deepEqual(await tracePaths(trace), [], 'a read-only run reports nothing')
+})
+
+test('installs nothing when no trace file is requested', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'off-')))
+  const { status, stderr } = await runPython('open("out.txt", "w").write("x")\nprint("ok")', { cwd: project })
+  assert.equal(status, 0)
+  assert.equal(stderr, '')
+  assert.equal(await readFile(join(project, 'out.txt'), 'utf8'), 'x')
+})
+
+test('leaves the standard library working', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'stdlib-')))
+  const trace = join(workspace, 'stdlib.jsonl')
+  const code = [
+    'import csv, json, pathlib, tempfile',
+    'path = pathlib.Path("a.csv")',
+    'with path.open("w", newline="") as handle:',
+    '    csv.writer(handle).writerow([1, 2])',
+    'print(path.read_text().strip())',
+    'print(json.dumps({"a": 1}))',
+  ].join('\n')
+  const { status } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0)
+  assert.ok((await tracePaths(trace)).includes(join(project, 'a.csv')))
+})
+
+test('a program started with -S bypasses the hook', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'nos-')))
+  const trace = join(workspace, 'nos.jsonl')
+  const { status } = await runPython('open("out.txt", "w").write("x")', { cwd: project, trace, args: ['-S'] })
+  assert.equal(status, 0)
+  await assert.rejects(readFile(trace, 'utf8'), /ENOENT/, '-S skips site, so no hook runs')
+})

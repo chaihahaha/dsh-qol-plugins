@@ -1,0 +1,147 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { createStore, sessionDirectoryName } from '../store.mjs'
+
+let workspace
+
+before(async () => {
+  workspace = await mkdtemp(join(tmpdir(), 'bash-history-store-'))
+})
+
+after(async () => {
+  await rm(workspace, { recursive: true, force: true })
+})
+
+/**
+ * Build one stored record.
+ * @param {number} index - record index used for time and command text.
+ * @param {string} cwd - working directory.
+ * @param {string[]} [files] - declared files.
+ * @returns {object} the record.
+ */
+function record(index, cwd, files) {
+  const at = 1_700_000_000_000 + index * 1000
+  return {
+    v: 1,
+    t: 'bash',
+    s: at,
+    e: at + 500,
+    cwd,
+    cmd: `step ${index}`,
+    ...files === undefined ? {} : { files },
+  }
+}
+
+test('records the unsanitized session id beside the log', async () => {
+  const root = join(workspace, 'header')
+  const store = createStore({ root })
+  const sessionId = 'session/with:unsafe chars'
+  await store.appendSession(sessionId, [record(0, '/work')])
+  const header = JSON.parse(await readFile(join(root, sessionDirectoryName(sessionId), 'session.json'), 'utf8'))
+  assert.equal(header.id, sessionId)
+  const page = await store.scanSession(sessionId, { maxMatches: 5, maxBytes: 1 << 20, maxMs: 5000 })
+  assert.equal(page.sessionId, sessionId)
+})
+
+test('finds a producer far outside the recent window', async () => {
+  const root = join(workspace, 'deep')
+  const store = createStore({ root })
+  const sessionId = 'deep-session'
+  const cwd = '/work/project'
+  const target = `${cwd}/dist/bundle.js`
+  const total = 20_000
+  const batch = []
+  for (let index = 0; index < total; index++) {
+    batch.push(record(index, cwd, index === 0 ? [target] : [`${cwd}/tmp/${index}.log`]))
+    if (batch.length === 500) {
+      await store.appendSession(sessionId, batch.splice(0))
+    }
+  }
+  const storePage = await store.scanSession(sessionId, { maxMatches: 5, maxBytes: 1 << 20, maxMs: 5000 })
+  assert.equal(storePage.records.length, 5)
+  assert.ok(storePage.complete === false, 'a five-record recent window cannot be complete')
+
+  const found = await store.scanSession(sessionId, {
+    order: 'oldest',
+    maxMatches: 5,
+    maxBytes: 256 << 20,
+    maxMs: 30_000,
+    prefilter: line => line.includes(JSON.stringify(target)),
+    accept: entry => entry.files.some(file => file === target),
+  })
+  assert.equal(found.records.length, 1)
+  assert.equal(found.records[0].cmd, 'step 0')
+  assert.equal(found.complete, true)
+})
+
+test('splits one batch across day directories', async () => {
+  const root = join(workspace, 'days')
+  const store = createStore({ root })
+  const sessionId = 'day-session'
+  const midnight = new Date(2026, 11, 4, 0, 0, 0).getTime()
+  const batch = [
+    { v: 1, t: 'bash', s: midnight - 1000, e: midnight, cwd: '/work', cmd: 'before midnight' },
+    { v: 1, t: 'bash', s: midnight + 1000, e: midnight + 2000, cwd: '/work', cmd: 'after midnight' },
+  ]
+  await store.appendSession(sessionId, batch)
+  const dir = join(root, sessionDirectoryName(sessionId))
+  assert.deepEqual((await readdir(dir)).sort(), ['2026-12-03', '2026-12-04', 'session.json'])
+  const page = await store.scanSession(sessionId, { maxMatches: 10, maxBytes: 1 << 20, maxMs: 5000 })
+  assert.deepEqual(page.records.map(entry => entry.cmd), ['after midnight', 'before midnight'])
+})
+
+test('skips whole day directories outside a time window', async () => {
+  const root = join(workspace, 'skip')
+  const store = createStore({ root })
+  const sessionId = 'skip-session'
+  const days = [new Date(2026, 10, 1, 12), new Date(2026, 10, 5, 12), new Date(2026, 10, 9, 12)]
+  for (const [index, day] of days.entries()) {
+    await store.appendSession(sessionId, [
+      { v: 1, t: 'bash', s: day.getTime(), e: day.getTime() + 1, cwd: '/work', cmd: `day ${index}` },
+    ])
+  }
+  const page = await store.scanSession(sessionId, {
+    since: new Date(2026, 10, 5, 0).getTime(),
+    until: new Date(2026, 10, 5, 23, 59).getTime(),
+    maxMatches: 10,
+    maxBytes: 1 << 20,
+    maxMs: 5000,
+  })
+  assert.deepEqual(page.records.map(entry => entry.cmd), ['day 1'])
+  assert.equal(page.filesRead, 1)
+})
+
+test('stops at the byte budget instead of reading everything', async () => {
+  const root = join(workspace, 'budget')
+  const store = createStore({ root })
+  const sessionId = 'budget-session'
+  const batch = []
+  for (let index = 0; index < 2_000; index++) batch.push(record(index, '/work', [`/work/${index}.log`]))
+  await store.appendSession(sessionId, batch)
+  const page = await store.scanSession(sessionId, {
+    order: 'oldest',
+    maxMatches: 1_000,
+    maxBytes: 64 * 1024,
+    maxMs: 5000,
+  })
+  assert.equal(page.complete, false)
+  assert.ok(page.bytes <= 128 * 1024, `bounded bytes, got ${page.bytes}`)
+  assert.ok(page.records.length < 2_000)
+})
+
+test('keeps the window semantics when filtering by time', async () => {
+  const root = join(workspace, 'window')
+  const store = createStore({ root })
+  const sessionId = 'window-session'
+  const batch = []
+  for (let index = 0; index < 100; index++) batch.push(record(index, '/work'))
+  await store.appendSession(sessionId, batch)
+  const since = 1_700_000_000_000 + 50_000
+  const page = await store.scanSession(sessionId, { since, maxMatches: 100, maxBytes: 1 << 20, maxMs: 5000 })
+  assert.equal(page.records.length, 50)
+  assert.equal(page.complete, true)
+  assert.ok(page.records.every(entry => entry.s >= since))
+})

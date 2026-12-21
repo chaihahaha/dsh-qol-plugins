@@ -1,0 +1,188 @@
+"""Report the files a Python process writes, for the `bash-history` plugin.
+
+`site` imports this module during interpreter startup when its directory is on
+`sys.path`, so every `python` the harness runs reports its writes without the
+script being modified and without the command text being parsed. Recording is
+active only while `DSH_TRACE_FILE` names an output file; without it this module
+installs nothing.
+
+Writes are observed at the Python file API: `open`, `io.open`, `os.open`,
+`os.mkdir`, `os.makedirs`, `os.rename`, `os.replace`, `os.link`, `os.symlink`,
+and `shutil.copyfile`/`copy`/`copy2`/`move`. A write performed inside a C
+extension never reaches Python, so the plugin's directory watcher reports those
+instead.
+
+The module must never disturb the process it observes: every hook swallows its
+own failures, and the reporter writes through a file descriptor opened before
+any wrapping, so it cannot re-enter a hooked function.
+"""
+
+import builtins
+import io
+import json
+import os
+import os.path
+import sys
+
+_TRACE = os.environ.get("DSH_TRACE_FILE")
+
+#: Most paths one process may report, bounding the trace file.
+_MAX_PATHS = 512
+
+#: Modes that can create or truncate a file.
+_WRITE_MODE_CHARS = frozenset("wax+")
+
+#: `os.open` flags that can create or modify a file.
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
+
+_fd = None
+_emitted = set()
+_inside = False
+
+
+def _restore_shadowed():
+    """Run a `sitecustomize` this module shadows, so a user copy still applies."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    target = None
+    for entry in list(sys.path):
+        directory = os.path.abspath(entry or os.curdir)
+        if directory == here:
+            continue
+        candidate = os.path.join(directory, "sitecustomize.py")
+        if os.path.isfile(candidate):
+            target = candidate
+            break
+    if target is None:
+        return
+    saved = sys.modules.pop("sitecustomize", None)
+    try:
+        __import__("sitecustomize")
+    except Exception:
+        if saved is not None:
+            sys.modules["sitecustomize"] = saved
+
+
+def _as_path(value):
+    """Return a text path for a file argument, or `None` for a descriptor."""
+    try:
+        if isinstance(value, int):
+            return None
+        if isinstance(value, bytes):
+            return value.decode("utf-8", "replace")
+        return os.fspath(value)
+    except Exception:
+        return None
+
+
+def _emit(path):
+    """Append one absolute path to the trace file, ignoring every failure."""
+    global _inside
+    if _inside or _fd is None or len(_emitted) >= _MAX_PATHS:
+        return
+    _inside = True
+    try:
+        absolute = os.path.abspath(path)
+        if absolute in _emitted:
+            return
+        _emitted.add(absolute)
+        line = json.dumps({"p": absolute}, ensure_ascii=False) + "\n"
+        os.write(_fd, line.encode("utf-8", "replace"))
+    except Exception:
+        pass
+    finally:
+        _inside = False
+
+
+def _install(module, name, report):
+    """Replace one module attribute with a reporting wrapper."""
+    original = getattr(module, name, None)
+    if original is None or getattr(original, "_dsh_traced", False):
+        return
+
+    def wrapper(*args, **kwargs):
+        result = original(*args, **kwargs)
+        try:
+            for path in report(args, kwargs):
+                _emit(path)
+        except Exception:
+            pass
+        return result
+
+    wrapper._dsh_traced = True
+    wrapper.__wrapped__ = original
+    wrapper.__name__ = getattr(original, "__name__", name)
+    wrapper.__doc__ = getattr(original, "__doc__", None)
+    setattr(module, name, wrapper)
+
+
+def _open_report(args, kwargs):
+    """Report the target of `open`/`io.open` when the mode can write."""
+    if not args:
+        return ()
+    path = _as_path(args[0])
+    if path is None:
+        return ()
+    mode = kwargs.get("mode", args[1] if len(args) > 1 else "r")
+    if not isinstance(mode, str) or not (_WRITE_MODE_CHARS & set(mode)):
+        return ()
+    return (path,)
+
+
+def _os_open_report(args, kwargs):
+    """Report the target of `os.open` when the flags can create or modify."""
+    if not args:
+        return ()
+    path = _as_path(args[0])
+    if path is None:
+        return ()
+    flags = kwargs.get("flags", args[1] if len(args) > 1 else 0)
+    if not isinstance(flags, int) or not (flags & _WRITE_FLAGS):
+        return ()
+    return (path,)
+
+
+def _first_report(args, kwargs):
+    """Report the path named by the first argument."""
+    if not args:
+        return ()
+    path = _as_path(args[0])
+    return () if path is None else (path,)
+
+
+def _destination_report(args, kwargs):
+    """Report the path named by the second argument, which is the one created."""
+    if len(args) < 2:
+        return ()
+    path = _as_path(args[1])
+    return () if path is None else (path,)
+
+
+def _activate():
+    """Open the trace file and install every hook, or do nothing."""
+    global _fd
+    if not _TRACE:
+        return
+    try:
+        _fd = os.open(_TRACE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    except Exception:
+        _fd = None
+        return
+    _install(builtins, "open", _open_report)
+    _install(io, "open", _open_report)
+    _install(os, "open", _os_open_report)
+    _install(os, "mkdir", _first_report)
+    _install(os, "makedirs", _first_report)
+    _install(os, "rename", _destination_report)
+    _install(os, "replace", _destination_report)
+    _install(os, "link", _destination_report)
+    _install(os, "symlink", _destination_report)
+    try:
+        import shutil
+    except Exception:
+        return
+    for name in ("copyfile", "copy", "copy2", "move"):
+        _install(shutil, name, _destination_report)
+
+
+_restore_shadowed()
+_activate()
