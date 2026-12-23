@@ -1,0 +1,6 @@
+# The bundle inserts one Host row. The plugin's Config defaults to
+# leafTokens 1024, fanout 20, and budgetTokens 4096; later profile patches can
+# override this row by id.
+- insert:
+    - id: context-history-tree
+      name: '@local/dsh-context-history-tree'

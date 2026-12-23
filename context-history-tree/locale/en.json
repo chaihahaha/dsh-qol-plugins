@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context history tree",
+    "description": "Compresses each finished turn into a tree node and, after compaction, adds a token-budgeted digest to the model's context. Recent turns stay detailed while older turns are compressed. The history_node tool descends from a root to a leaf and can read the original turn. It adds one summarization call per finished turn plus parent calls, and stores derived records in the context-history-tree storage domain."
+  }
+}
