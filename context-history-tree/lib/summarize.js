@@ -8,6 +8,7 @@
  */
 
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { selectSummaryReasoningEffort, summaryRequestLimits } from './limits.js'
 
 const SYSTEM_PROMPT = [
   'You compress conversation history for an AI coding assistant.',
@@ -29,7 +30,7 @@ function capChars(text, limit) {
 function conversationTarget(agent) {
   const latest = agent.session.requestHeader()?.config
   if (latest !== undefined && latest.provider.length > 0 && latest.model.length > 0) {
-    return { provider: latest.provider, model: latest.model }
+    return { provider: latest.provider, model: latest.model, source: 'routed' }
   }
   const options = agent.options
   if (
@@ -38,7 +39,7 @@ function conversationTarget(agent) {
     && options.model !== undefined
     && options.model.length > 0
   ) {
-    return { provider: options.provider, model: options.model }
+    return { provider: options.provider, model: options.model, source: 'agent-options' }
   }
   return undefined
 }
@@ -46,15 +47,30 @@ function conversationTarget(agent) {
 export function resolveSummaryTarget(config, agent, ctx) {
   const configuredProvider = config.summarizationProvider?.trim() ?? ''
   const configuredModel = config.summarizationModel?.trim() ?? ''
+  const agentCompaction = agent?.ctx?.get?.('compaction')
+  const rootCompaction = ctx?.get?.('compaction')
+  const compaction = agentCompaction ?? rootCompaction
+  const compactionScope = agentCompaction !== undefined
+    ? 'agent'
+    : rootCompaction !== undefined
+      ? 'root'
+      : 'none'
   if (configuredProvider.length > 0 && configuredModel.length > 0) {
-    return { provider: configuredProvider, model: configuredModel }
+    return {
+      provider: configuredProvider,
+      model: configuredModel,
+      source: 'plugin',
+      compactionScope,
+    }
   }
 
   // compaction-basic resolves its summary route per conversation target:
   // an exact model policy override wins, then the global summary target, then
-  // the routed model itself. Mirror that order here.
+  // the routed model itself. Mirror that order here. The compaction service is
+  // usually mounted in the agent/preset scope, not at the profile root, so
+  // prefer the agent's context.
   const target = conversationTarget(agent)
-  const compactionConfig = ctx?.get?.('compaction')?.config
+  const compactionConfig = compaction?.config
   const policy = target === undefined
     ? undefined
     : compactionConfig?.modelPolicies?.find((entry) =>
@@ -68,9 +84,43 @@ export function resolveSummaryTarget(config, agent, ctx) {
     : compactionConfig?.summarizationModel
   const provider = typeof providerValue === 'string' ? providerValue.trim() : ''
   const model = typeof modelValue === 'string' ? modelValue.trim() : ''
-  if (provider.length > 0 && model.length > 0) return { provider, model }
+  if (provider.length > 0 && model.length > 0) {
+    const fromPolicy = policy !== undefined
+      && (policy.summarizationProvider !== undefined || policy.summarizationModel !== undefined)
+    return { provider, model, source: fromPolicy ? 'compaction-policy' : 'compaction', compactionScope }
+  }
 
-  return target
+  return target === undefined ? undefined : { ...target, compactionScope }
+}
+
+/**
+ * Resolve the target and the request limits for one summary call.
+ * The output cap is separate from the node target. The input character limit
+ * is also reduced when the target model's context window is known and smaller
+ * than the configured `maxInputChars`.
+ */
+export async function resolveSummaryRequest(ctx, config, agent, signal) {
+  const target = resolveSummaryTarget(config, agent, ctx)
+  if (target === undefined) return undefined
+
+  let modelInfo
+  let modelInfoError
+  try {
+    modelInfo = await ctx.llm.resolveModelInfo(target.provider, target.model, signal)
+  } catch (error) {
+    modelInfoError = error instanceof Error ? error.message : String(error)
+  }
+
+  const reasoning = selectSummaryReasoningEffort(config, modelInfo)
+  return {
+    target,
+    modelInfo,
+    modelInfoError,
+    requestedReasoningEffort: reasoning.requested,
+    reasoningEffort: reasoning.effort,
+    reasoningEffortSource: reasoning.source,
+    ...summaryRequestLimits(config, modelInfo, { reasoningOff: reasoning.effort === 'off' }),
+  }
 }
 
 export function estimateSummaryTokens(text) {
@@ -82,8 +132,8 @@ export function capSummary(text, config) {
   return capChars(String(text), Math.max(256, config.leafTokens * 4))
 }
 
-export function leafPrompt(turnData, config) {
-  const text = capChars(turnData.text, config.maxInputChars)
+export function leafPrompt(turnData, config, maxInputChars = config.maxInputChars) {
+  const text = capChars(turnData.text, maxInputChars)
   return [
     `Compress this single conversation turn into a compact retrieval summary of at most ${config.leafTokens} tokens.`,
     'Focus on the user request, the actions taken, the outcome, and any facts that would let a later reader decide whether to retrieve this turn in full.',
@@ -96,7 +146,7 @@ export function leafPrompt(turnData, config) {
   ].join('\n')
 }
 
-export function parentPrompt(children, config) {
+export function parentPrompt(children, config, maxInputChars = config.maxInputChars) {
   const lines = [
     `Compress these ${children.length} child summaries into one retrieval node covering turns ${Math.min(...children.map(child => child.turnStart))}-${Math.max(...children.map(child => child.turnEnd))}.`,
     `Keep distinct user goals, decisions, files, commands, errors, and unresolved work so a later reader can tell which older range holds a detail. Output at most ${config.leafTokens} tokens.`,
@@ -107,7 +157,7 @@ export function parentPrompt(children, config) {
     lines.push(`[${child.id}] turns ${child.turnStart}-${child.turnEnd}: ${child.summary}`)
   }
   lines.push('</children>')
-  return capChars(lines.join('\n'), config.maxInputChars)
+  return capChars(lines.join('\n'), maxInputChars)
 }
 
 export function fallbackLeafSummary(turnData, config) {
@@ -122,46 +172,143 @@ export function fallbackParentSummary(children, config) {
   return `[Automatic summary unavailable; child summaries follow]\n${capChars(body, Math.max(512, config.leafTokens * 4 - 64))}`
 }
 
+function withDiagnostics(error, diagnostics) {
+  if (error instanceof Error) {
+    try {
+      error.diagnostics = { ...(error.diagnostics ?? {}), ...diagnostics }
+      return error
+    } catch {
+      // Fall through and wrap a non-extensible error.
+    }
+  }
+  const wrapped = new Error(error instanceof Error ? error.message : String(error))
+  wrapped.diagnostics = { ...(error instanceof Error ? error.diagnostics : {}), ...diagnostics }
+  return wrapped
+}
+
+function describeFailure(diagnostics, maxTokens) {
+  const parts = [
+    `finish=${diagnostics.finish ?? 'unknown'}`,
+    `maxTokens=${maxTokens ?? 'model-default'}`,
+    diagnostics.reasoningChars > 0 ? `reasoningChars=${diagnostics.reasoningChars}` : undefined,
+    diagnostics.usage?.outputTokens !== undefined ? `outputTokens=${diagnostics.usage.outputTokens}` : undefined,
+    diagnostics.usage?.reasoningTokens !== undefined ? `reasoningTokens=${diagnostics.usage.reasoningTokens}` : undefined,
+  ]
+  return parts.filter(part => part !== undefined).join(', ')
+}
+
 /**
  * Run one auxiliary stream through the configured compaction target.
  *
- * @returns the concatenated text blocks.
+ * @returns `{ text, diagnostics }`; diagnostics records target, request cap,
+ * model context, finish reason, usage, and reasoning/text lengths.
  * @throws for an absent target, stream failure, abort, or empty text.
  */
-export async function summarize(ctx, config, agent, prompt, signal) {
-  const target = resolveSummaryTarget(config, agent, ctx)
+export async function summarize(ctx, config, agent, prompt, signal, request) {
+  const startedAt = Date.now()
+  const resolved = request ?? await resolveSummaryRequest(ctx, config, agent, signal)
+  const target = resolved?.target
+  const diagnostics = {
+    provider: target?.provider,
+    model: target?.model,
+    source: target?.source,
+    compactionScope: target?.compactionScope,
+    leafTokens: config.leafTokens,
+    requestedMaxTokens: resolved?.requestedMaxTokens,
+    requestMaxTokens: resolved?.maxOutputTokens ?? null,
+    outputMode: resolved?.unbounded ? 'model-default' : 'capped',
+    maxInputChars: resolved?.maxInputChars,
+    contextWindow: resolved?.contextWindow,
+    modelDefaultMaxTokens: resolved?.modelInfo?.defaultMaxTokens,
+    modelReasoningDefault: resolved?.modelInfo?.reasoning?.defaultEffort,
+    modelReasoningEfforts: resolved?.modelInfo?.reasoning?.efforts?.map(effort => effort.id),
+    summaryReasoningEffort: resolved?.reasoningEffort ?? null,
+    summaryReasoningEffortRequested: resolved?.requestedReasoningEffort || undefined,
+    summaryReasoningEffortSource: resolved?.reasoningEffortSource,
+    outputClamped: resolved?.outputClamped || undefined,
+    modelInfoError: resolved?.modelInfoError,
+    promptChars: prompt.length,
+    startedAt,
+  }
   if (target === undefined) {
-    throw new Error('no provider/model available for the history tree: configure summarizationProvider/summarizationModel, route a request, or set both AgentOptions fields')
+    throw withDiagnostics(
+      new Error('no provider/model available for the history tree: configure summarizationProvider/summarizationModel, route a request, or set both AgentOptions fields'),
+      diagnostics,
+    )
   }
   signal?.throwIfAborted()
   const assembler = new BlockAssembler()
-  for await (const chunk of ctx.llm.stream({
-    provider: target.provider,
-    model: target.model,
-    system: SYSTEM_PROMPT,
-    messages: [{
-      role: 'user',
-      content: [{ type: 'text', text: prompt }],
-    }],
-    maxTokens: config.leafTokens,
-    sessionId: agent.session.id,
-    purpose: 'compaction',
-    ...(signal === undefined ? {} : { signal }),
-  })) {
-    assembler.push(chunk)
+  try {
+    const options = {
+      provider: target.provider,
+      model: target.model,
+      system: SYSTEM_PROMPT,
+      messages: [{
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+      }],
+      sessionId: agent.session.id,
+      purpose: 'compaction',
+      ...(resolved.maxOutputTokens === undefined ? {} : { maxTokens: resolved.maxOutputTokens }),
+      ...(resolved.reasoningEffort ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      ...(signal === undefined ? {} : { signal }),
+    }
+    for await (const chunk of ctx.llm.stream(options)) {
+      assembler.push(chunk)
+    }
+  } catch (error) {
+    diagnostics.durationMs = Date.now() - startedAt
+    diagnostics.error = error instanceof Error ? error.message : String(error)
+    throw withDiagnostics(error, diagnostics)
   }
+  diagnostics.durationMs = Date.now() - startedAt
   signal?.throwIfAborted()
   const finish = assembler.finish
-  if (finish.kind === 'aborted') throw signal?.reason ?? new Error('history tree summarization aborted')
+  diagnostics.finish = finish.kind
+  if (finish.kind === 'error' || finish.kind === 'aborted') {
+    diagnostics.failureCode = finish.failure?.code
+    diagnostics.failureMessage = finish.failure?.message
+  }
+  diagnostics.usage = assembler.usage
+
+  let blocks
+  try {
+    blocks = assembler.blocks()
+  } catch (error) {
+    diagnostics.blockError = error instanceof Error ? error.message : String(error)
+    throw withDiagnostics(error, diagnostics)
+  }
+  diagnostics.blockTypes = blocks.map(block => block.type)
+  diagnostics.reasoningChars = blocks.reduce(
+    (sum, block) => sum + (block.type === 'reasoning' ? block.text.length : 0),
+    0,
+  )
+  diagnostics.textChars = blocks.reduce(
+    (sum, block) => sum + (block.type === 'text' ? block.text.length : 0),
+    0,
+  )
+
+  if (finish.kind === 'aborted') {
+    throw withDiagnostics(signal?.reason ?? new Error('history tree summarization aborted'), diagnostics)
+  }
   if (finish.kind === 'error') {
     const failure = finish.failure
-    throw new Error(`history tree summarization failed${failure?.code === undefined ? '' : ` (${failure.code})`}: ${failure?.message ?? 'unknown error'}`)
+    throw withDiagnostics(
+      new Error(`history tree summarization failed${failure?.code === undefined ? '' : ` (${failure.code})`}: ${failure?.message ?? 'unknown error'}`),
+      diagnostics,
+    )
   }
-  const text = assembler.blocks()
+
+  const text = blocks
     .filter(block => block.type === 'text')
     .map(block => block.text)
     .join('')
     .trim()
-  if (text.length === 0) throw new Error('history tree summarization produced no text')
-  return text
+  if (text.length === 0) {
+    throw withDiagnostics(
+      new Error(`history tree summarization produced no text (${describeFailure(diagnostics, resolved.maxOutputTokens)})`),
+      diagnostics,
+    )
+  }
+  return { text, diagnostics }
 }

@@ -28,7 +28,7 @@ The one-time cost is real: when the plugin first attaches to an old session, `ba
 ## Requirements
 
 - DeepSeek Harness with `ctx.llm`, `ctx.tools`, `ctx.agents`, `ctx.storageDomain`, and `ctx.sessionQuery` mounted. The shipped `dsh-base` composition provides all five, including the JSON storage backend and domain form.
-- A routable model. The plugin resolves its target in the same order as `dsh-compaction-basic`: its own `summarizationProvider`/`summarizationModel`, then a matching `modelPolicies` summary override for the routed conversation model, then the global summary target configured for compaction, then the latest logged request target, then `AgentOptions`.
+- A routable model. The plugin resolves its target in the same order as `dsh-compaction-basic`: its own `summarizationProvider`/`summarizationModel`, then a matching `modelPolicies` summary override for the routed conversation model, then the global summary target configured for compaction, then the latest logged request target, then `AgentOptions`. The compaction service is read from the live agent's scope, so a compact model configured in an agent preset is preferred over the profile-root model.
 - A provider adapter that accepts the auxiliary `purpose: "compaction"` marker. Shipped adapters do; an adapter that maps purpose to transport metadata can handle it without rejecting.
 
 ## Usage
@@ -50,6 +50,7 @@ Set these fields on the `context-history-tree` row in the profile patch, for exa
 - id: context-history-tree
   config:
     leafTokens: 1024
+    summaryMaxTokens: 0
     fanout: 20
     budgetTokens: 4096
     digestPreviewChars: 240
@@ -57,10 +58,12 @@ Set these fields on the `context-history-tree` row in the profile patch, for exa
 
 | Field | Default | Meaning |
 |---|---|---|
-| `leafTokens` | `1024` | Output-token ceiling for every node, leaf or parent. |
+| `leafTokens` | `1024` | Target output length for every node, leaf or parent. |
+| `summaryMaxTokens` | `0` | Output-token cap for one summary request. `0` means automatic: when the effective reasoning effort is `off`, the cap is `leafTokens`; otherwise it is `max(4 × leafTokens, leafTokens + 2048)` (4096 for `leafTokens: 1024`). `-1` omits the request `maxTokens` field entirely so the target adapter/model applies its own maximum output capability. An explicit positive value must be at least `leafTokens`. This cap is independent of the compaction service's own `maxTokens`. |
+| `summaryReasoningEffort` | `''` | Reasoning-effort id passed to summary calls. Empty is automatic: prefer the target model's advertised `off` effort so summaries do not spend output tokens on reasoning; models without an `off` level keep their own default. An explicit effort is used only when the target model advertises it. |
 | `fanout` | `20` | Number of same-level children grouped into one parent. |
 | `budgetTokens` | `4096` | Target ceiling for the injected digest message, including its header, footer, and message framing. Token counts are approximate, so the digest can be slightly over. |
-| `maxInputChars` | `120000` | Maximum source characters sent to one summarization call. The middle is omitted when a turn or parent input is larger. |
+| `maxInputChars` | `120000` | Maximum source characters sent to one summarization call. It is reduced further when the target model's known context window is smaller. The middle is omitted when a turn or parent input is larger. |
 | `summarizationProvider` | `''` | Explicit summary provider; set together with `summarizationModel`. An empty pair inherits `dsh-compaction-basic`'s target, including a matching `modelPolicies` override, then the routed target. |
 | `summarizationModel` | `''` | Explicit summary model; set together with `summarizationProvider`. |
 | `maxOriginalChars` | `24000` | Maximum characters returned by one `history_node` `action: "original"` call. Further pages use `offset`. |
@@ -69,7 +72,20 @@ Set these fields on the `context-history-tree` row in the profile patch, for exa
 | `backfillOnAttach` | `true` | Schedule summaries for already-closed turns when a live agent is attached. This can add model calls for old sessions. |
 | `maxConcurrentSummaries` | `1` | Maximum plugin summary calls in flight across all sessions. The default serializes the tree's own leaf, parent, and digest work; raise it only when the compact model can serve parallel requests. |
 
-The plugin fails activation when only one of `summarizationProvider` and `summarizationModel` is set, or when `budgetTokens` is not at least 384 tokens above `leafTokens`.
+The plugin fails activation when only one of `summarizationProvider` and `summarizationModel` is set, when `summaryMaxTokens` is non-zero but below `leafTokens`, or when `budgetTokens` is not at least 384 tokens above `leafTokens`.
+
+## Diagnostics
+
+The plugin appends JSON-lines diagnostics to `$DSH_HOME/logs/context-history-tree.log` (normally `~/.dsh/logs/context-history-tree.log`). The file rotates to `.1` after roughly 4 MiB. Logging is best-effort and never blocks summarization.
+
+Useful records include `plugin activated`, `backfill start`/`backfill done`, `leaf summary ok`, `leaf summary failed`, `parent summary ok`, `parent summary failed`, `digest built`, and `digest injected`. Each summary record carries the session id, target provider/model and source, `compactionScope`, `requestMaxTokens`, `outputMode`, `summaryReasoningEffort`, `summaryReasoningEffortSource`, `maxInputChars`, `contextWindow`, `finish`, `usage`, `reasoningChars`, `textChars`, `inputTruncated`, and `fallback`. `summaryReasoningEffortSource` is `auto-off`, `configured`, `ignored-unsupported`, or `model-default`. The target source is one of `plugin`, `compaction-policy`, `compaction`, `routed`, or `agent-options`; `compactionScope` is `agent`, `root`, or `none`; `outputMode` is `capped` or `model-default`.
+
+Interpretation:
+
+- `leaf summary failed` with `finish: max-tokens`, `reasoningChars > 0`, and `textChars: 0` means the reasoning model consumed the whole output cap before emitting text. Raise `summaryMaxTokens` (or lower `summaryReasoningEffort` if the model advertises one). A warning such as `leaf summary ... hit the output cap` with non-empty text means the summary was produced but may be truncated; raise the cap if the quality matters.
+- If `outputMode` is `model-default` (`summaryMaxTokens: -1`) and the call still ends with `finish: max-tokens` before text, the plugin has no further output cap to raise: the target model or provider's own output capability/context limit was reached.
+- `inputTruncated: true` means the turn or parent input did not fit and the middle was omitted. The plugin does not recursively chunk a single oversized turn.
+- `target.source` confirms whether the configured compact model was used. The plugin resolves the compaction service from the agent's scope, so an agent-preset compact model is preferred over the routed conversation model.
 
 ## What the model sees
 
@@ -88,7 +104,7 @@ Earlier turns of this session, embedded as a hierarchy. Newer ranges are shown i
 
 ## Data and cost
 
-- Each closed turn costs one summarization call. Parent creation costs roughly one call per `fanout` nodes. `backfillOnAttach` can add many calls the first time it sees an old session.
+- Each closed turn costs one summarization call. Parent creation costs roughly one call per `fanout` nodes. `backfillOnAttach` can add many calls the first time it sees an old session. Summary requests prefer the model's `off` reasoning effort when it is advertised, so the automatic output cap can be the leaf target itself. If a model has no `off` level, the plugin reserves output-token headroom for reasoning. With `summaryMaxTokens: -1`, a reasoning model can think much longer and a summary call may take substantially more time and output tokens.
 - This plugin's summary calls are serialized globally by default (`maxConcurrentSummaries: 1`). The plugin does not share a lock with the main agent loop or with `dsh-compaction-basic`, so a background tree summary can still overlap a conversation request or a compaction's own summary call. A compact model that rejects every concurrent request needs an external serialization or a model/server that queues requests.
 - The digest budget counts the injected message, not tool definitions or the rest of the conversation.
 - `context_history_tree.sessions` stores per-session roots, the next node id, and the turn-to-leaf index. `context_history_tree.nodes` stores one record per node. Keys are path-safe, and malformed records are backed up and skipped because the data is derived.
@@ -98,11 +114,14 @@ Earlier turns of this session, embedded as a hierarchy. Newer ranges are shown i
 
 - The default compaction checkpoint remains in the conversation. The digest is additional memory, not a replacement for it, so compacted ranges and the retained recent tail can overlap with tree entries.
 - A leaf is a compressed summary. The digest shows only a preview of each node summary; the tool returns the full summary and can read the original log range, but that requires more calls. The original transcript is not embedded in the tree.
-- Summarization uses the token heuristic and a model output cap, not exact provider tokenization. The digest budget is also approximate. If a summary call fails, the plugin stores a truncated deterministic fallback so coverage is preserved; that node is less polished than a model summary.
+- Summarization uses the token heuristic and a model output cap, not exact provider tokenization. The digest budget is also approximate. If a summary call fails, the plugin stores a truncated deterministic fallback so coverage is preserved; that node is less polished than a model summary. The fallback text is generic; the log contains the finish reason and error.
+- A single very long turn is middle-truncated to fit the target model's context window; it is not split into sub-turns and recursively summarized. The log records `inputTruncated` when this happens.
+- Reasoning blocks are discarded when a node summary is built; only text blocks are stored, and `leafTokens` caps only that final text. Summary calls prefer an advertised `off` effort by default, but the plugin cannot make a provider stop counting reasoning tokens toward its total output budget when reasoning is enabled. `summaryMaxTokens: -1` removes the plugin's own cap, but the target model's output capability and context window remain the ultimate limit.
+- Fallback nodes that already exist in the derived store are not automatically re-summarized after upgrading these settings. New summaries use the new output headroom; rebuilding a session's derived tree is a separate operation.
 - The tree covers closed turns. An open turn is left to normal conversation history until it closes.
 - Leaf and parent summaries run in the background after `turn/end`. If a Host exits immediately after a turn (for example, a one-shot headless process), that work can be cut short; resuming or reopening the session triggers backfill and recreates missing leaves from the session log.
 - This is a Host-only bundle with no settings panel; edit the profile patch to tune it.
 
 ## Verification status
 
-The pure tree-growth, digest-selection, and transcript logic has unit tests in `test/`. The tests cover canonical 20-ary growth at 8,000 turns, preview-based digest selection, recent-first expansion, leaf coverage, and the storage domain name rule. On DeepSeek Harness 0.2.2-rc.5, the Host path was also exercised in a new session: leaf creation, `history_node` root/leaf/original reads, and a forced compaction that injected the `<history-tree>` digest.
+The pure tree-growth, digest-selection, transcript, request-limit, and file-logger logic has unit tests in `test/`. The tests cover canonical 20-ary growth at 8,000 turns, preview-based digest selection, recent-first expansion, leaf coverage, summary output headroom, context-window input limits, the storage domain name rule, and JSON-lines file logging. On DeepSeek Harness 0.2.2-rc.5, the Host path was also exercised in a new session: leaf creation, `history_node` root/leaf/original reads, and a forced compaction that injected the `<history-tree>` digest. A local reasoning model reproduced the empty-summary failure at a 1024-token output cap (reasoning consumed the cap with `finish_reason: length`). With reasoning disabled it produced a complete 586-token summary with `finish_reason: stop` and zero reasoning tokens; with reasoning enabled at 4096 it produced a longer summary but hit the cap. The plugin now prefers an advertised `off` effort by default and uses `leafTokens` as the automatic output cap in that case. The new file log records the same finish/usage facts for every Host summary call. The `summaryMaxTokens: -1` mode was also exercised: the log recorded `outputMode: model-default` and the summary completed without a plugin-imposed output cap.

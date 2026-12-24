@@ -44,8 +44,10 @@ import {
   fallbackParentSummary,
   leafPrompt,
   parentPrompt,
+  resolveSummaryRequest,
   summarize,
 } from './lib/summarize.js'
+import { createFileLogger } from './lib/log.js'
 import {
   historyTreeDomain,
   nodeRecordKey,
@@ -57,6 +59,8 @@ export const inject = ['tools', 'llm', 'agents', 'storageDomain', 'sessionQuery'
 
 export const Config = z.object({
   leafTokens: z.number().step(1).min(128).max(8192).default(1024),
+  summaryMaxTokens: z.number().step(1).min(-1).max(65536).default(0),
+  summaryReasoningEffort: z.string().default(''),
   fanout: z.number().step(1).min(2).max(64).default(20),
   budgetTokens: z.number().step(1).min(512).max(65536).default(4096),
   maxInputChars: z.number().step(1).min(4000).max(2_000_000).default(120_000),
@@ -85,6 +89,8 @@ function errorMessage(error) {
 function resolveConfig(raw) {
   const config = {
     leafTokens: raw.leafTokens ?? 1024,
+    summaryMaxTokens: raw.summaryMaxTokens ?? 0,
+    summaryReasoningEffort: String(raw.summaryReasoningEffort ?? '').trim(),
     fanout: raw.fanout ?? 20,
     budgetTokens: raw.budgetTokens ?? 4096,
     maxInputChars: raw.maxInputChars ?? 120_000,
@@ -98,6 +104,9 @@ function resolveConfig(raw) {
   }
   if ((config.summarizationProvider.length === 0) !== (config.summarizationModel.length === 0)) {
     throw new Error('context-history-tree: set both summarizationProvider and summarizationModel, or leave both empty')
+  }
+  if (config.summaryMaxTokens > 0 && config.summaryMaxTokens < config.leafTokens) {
+    throw new Error('context-history-tree: summaryMaxTokens must be 0 (auto), -1 (model default), or at least leafTokens')
   }
   if (config.budgetTokens < config.leafTokens + 384) {
     throw new Error('context-history-tree: budgetTokens must exceed leafTokens by at least 384 tokens')
@@ -114,6 +123,11 @@ function nodeIdText(value) {
 
 export async function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig ?? {})
+  const fileLog = createFileLogger()
+  fileLog.info('plugin activated', {
+    logFile: fileLog.file,
+    config,
+  })
   const domain = await ctx.storageDomain.open(historyTreeDomain)
   /** @type {Map<string, any>} */
   const states = new Map()
@@ -145,12 +159,13 @@ export async function apply(ctx, rawConfig) {
     })
   }
 
-  const logWarn = (message) => {
+  const logWarn = (message, data) => {
     try {
       ctx.logger.warn(message)
     } catch {
       // Logging must never break the agent loop.
     }
+    fileLog.warn(message, data)
   }
 
   function getState(sessionId) {
@@ -215,17 +230,72 @@ export async function apply(ctx, rawConfig) {
     state.closedTurnsSynced = true
   }
 
+  function summaryRequestFields(request) {
+    if (request === undefined) return {}
+    return {
+      target: request.target,
+      contextWindow: request.contextWindow,
+      maxInputChars: request.maxInputChars,
+      requestedMaxTokens: request.requestedMaxTokens,
+      requestMaxTokens: request.maxOutputTokens,
+      outputClamped: request.outputClamped || undefined,
+      modelInfoError: request.modelInfoError,
+    }
+  }
+
   async function createParent(agent, state, childIds, signal = state.abort.signal) {
     const children = childIds.map(id => currentMetaNode(state, id))
     if (children.some(child => child === undefined)) {
       throw new Error('cannot group history nodes: a child record is missing')
     }
+    const childRange = `${childIds[0]}-${childIds[childIds.length - 1]}`
+    let request
+    try {
+      request = await resolveSummaryRequest(ctx, config, agent, signal)
+    } catch (error) {
+      logWarn(`context-history-tree: summary request resolution failed for parent ${childRange}: ${errorMessage(error)}`, {
+        sessionId: state.sessionId,
+        phase: 'parent',
+        childRange,
+      })
+    }
+    if (signal.aborted || state.abort.signal.aborted || unloading) return false
+    const prompt = parentPrompt(children, config, request?.maxInputChars)
     let summary
     try {
-      summary = await withSummaryPermit(() => summarize(ctx, config, agent, parentPrompt(children, config), signal))
+      const result = await withSummaryPermit(() => summarize(ctx, config, agent, prompt, signal, request))
+      summary = result.text
+      fileLog.info('parent summary ok', {
+        sessionId: state.sessionId,
+        phase: 'parent',
+        childRange,
+        childCount: children.length,
+        promptChars: prompt.length,
+        ...result.diagnostics,
+        summaryChars: summary.length,
+      })
+      if (result.diagnostics.finish === 'max-tokens') {
+        logWarn(`context-history-tree: parent summary ${childRange} hit the output cap; the summary may be truncated`, {
+          sessionId: state.sessionId,
+          phase: 'parent',
+          childRange,
+          ...result.diagnostics,
+        })
+      }
     } catch (error) {
       if (signal.aborted || state.abort.signal.aborted || unloading) return false
-      logWarn(`context-history-tree: parent summary failed for ${childIds[0]}-${childIds[childIds.length - 1]}: ${errorMessage(error)}`)
+      const diagnostics = error?.diagnostics ?? {}
+      logWarn(`context-history-tree: parent summary failed for ${childRange}: ${errorMessage(error)}`, {
+        sessionId: state.sessionId,
+        phase: 'parent',
+        childRange,
+        childCount: children.length,
+        promptChars: prompt.length,
+        ...summaryRequestFields(request),
+        ...diagnostics,
+        fallback: true,
+        error: errorMessage(error),
+      })
       summary = fallbackParentSummary(children, config)
     }
     if (signal.aborted || state.abort.signal.aborted || unloading) return false
@@ -262,21 +332,79 @@ export async function apply(ctx, rawConfig) {
       if (rootIndex !== -1) state.meta.roots.splice(rootIndex, 1)
       await persistMeta(state)
     }
+    let request
+    try {
+      request = await resolveSummaryRequest(ctx, config, agent, signal)
+    } catch (error) {
+      logWarn(`context-history-tree: summary request resolution failed for turn ${turn}: ${errorMessage(error)}`, {
+        sessionId: state.sessionId,
+        phase: 'leaf',
+        turn,
+      })
+    }
+    if (signal.aborted || state.abort.signal.aborted || unloading) return
+    const maxInputChars = request?.maxInputChars ?? config.maxInputChars
     const eventLog = events ?? await readEvents(state.sessionId)
     if (signal.aborted || state.abort.signal.aborted || unloading) return
     const turnData = extractTurn(eventLog, turn, {
-      maxTotalChars: config.maxInputChars,
+      maxTotalChars: maxInputChars,
     })
     if (turnData === undefined) return
     let summary
+    let prompt
     if (turnData.text.trim().length === 0) {
       summary = EMPTY_TURN_SUMMARY
+      fileLog.info('leaf empty', {
+        sessionId: state.sessionId,
+        phase: 'leaf',
+        turn,
+        messageCount: turnData.messageCount,
+        ...summaryRequestFields(request),
+      })
     } else {
+      prompt = leafPrompt(turnData, config, maxInputChars)
       try {
-        summary = await withSummaryPermit(() => summarize(ctx, config, agent, leafPrompt(turnData, config), signal))
+        const result = await withSummaryPermit(() => summarize(ctx, config, agent, prompt, signal, request))
+        summary = result.text
+        fileLog.info('leaf summary ok', {
+          sessionId: state.sessionId,
+          phase: 'leaf',
+          turn,
+          seqStart: turnData.seqStart,
+          seqEnd: turnData.seqEnd,
+          messageCount: turnData.messageCount,
+          turnDataChars: turnData.text.length,
+          promptChars: prompt.length,
+          inputTruncated: turnData.text.includes('characters omitted from the middle') || prompt.includes('characters omitted'),
+          ...result.diagnostics,
+          summaryChars: summary.length,
+        })
+        if (result.diagnostics.finish === 'max-tokens') {
+          logWarn(`context-history-tree: leaf summary for turn ${turn} hit the output cap; the summary may be truncated`, {
+            sessionId: state.sessionId,
+            phase: 'leaf',
+            turn,
+            ...result.diagnostics,
+          })
+        }
       } catch (error) {
         if (signal.aborted || state.abort.signal.aborted || unloading) return
-        logWarn(`context-history-tree: leaf summary failed for turn ${turn}: ${errorMessage(error)}`)
+        const diagnostics = error?.diagnostics ?? {}
+        logWarn(`context-history-tree: leaf summary failed for turn ${turn}: ${errorMessage(error)}`, {
+          sessionId: state.sessionId,
+          phase: 'leaf',
+          turn,
+          seqStart: turnData.seqStart,
+          seqEnd: turnData.seqEnd,
+          messageCount: turnData.messageCount,
+          turnDataChars: turnData.text.length,
+          promptChars: prompt.length,
+          inputTruncated: turnData.text.includes('characters omitted from the middle') || prompt.includes('characters omitted'),
+          ...summaryRequestFields(request),
+          ...diagnostics,
+          fallback: true,
+          error: errorMessage(error),
+        })
         summary = fallbackLeafSummary(turnData, config)
       }
     }
@@ -317,8 +445,13 @@ export async function apply(ctx, rawConfig) {
       if (signal.aborted || state.abort.signal.aborted || unloading) return
       rememberClosedTurns(state, events)
     }
-    const missing = [...state.closedTurns].some(turn => !hasLeafNode(state, turn))
-    if (!missing) return
+    const missingTurns = [...state.closedTurns].filter(turn => !hasLeafNode(state, turn))
+    if (missingTurns.length === 0) return
+    fileLog.info('digest ensure leaves', {
+      sessionId: state.sessionId,
+      missing: missingTurns.length,
+      closedTurns: state.closedTurns.size,
+    })
     const events = await readEvents(state.sessionId)
     if (signal.aborted || state.abort.signal.aborted || unloading) return
     rememberClosedTurns(state, events)
@@ -357,8 +490,31 @@ export async function apply(ctx, rawConfig) {
       headerLine,
       previewChars: config.digestPreviewChars,
     })
-    if (digest !== null && digest.overBudget) {
-      logWarn(`context-history-tree: digest is slightly over its approximate token budget (${digest.messageTokens} > ${config.budgetTokens})`)
+    if (digest === null) {
+      fileLog.info('digest not built', {
+        sessionId: state.sessionId,
+        roots: state.meta.roots.length,
+        budget: config.budgetTokens,
+      })
+      return null
+    }
+    fileLog.info('digest built', {
+      sessionId: state.sessionId,
+      roots: state.meta.roots.length,
+      selectedNodes: digest.ids.length,
+      messageTokens: digest.messageTokens,
+      budget: config.budgetTokens,
+      previewChars: config.digestPreviewChars,
+      coverage: coverageLabel(state).trim(),
+      overBudget: digest.overBudget,
+    })
+    if (digest.overBudget) {
+      logWarn(`context-history-tree: digest is slightly over its approximate token budget (${digest.messageTokens} > ${config.budgetTokens})`, {
+        sessionId: state.sessionId,
+        selectedNodes: digest.ids.length,
+        messageTokens: digest.messageTokens,
+        budget: config.budgetTokens,
+      })
     }
     return digest
   }
@@ -380,15 +536,47 @@ export async function apply(ctx, rawConfig) {
     if (state.backfillQueued) return
     state.backfillQueued = true
     enqueue(state, async () => {
+      const startedAt = Date.now()
       try {
         const events = await readEvents(state.sessionId)
         if (state.abort.signal.aborted || unloading) return
         rememberClosedTurns(state, events)
         if (needsDigestAfterHistory(events)) state.needsDigest = true
-        if (!config.backfillOnAttach) return
-        for (const turn of closedTurnNumbers(events)) {
+        const closedTurns = closedTurnNumbers(events)
+        const missing = closedTurns.filter(turn => !hasLeafNode(state, turn))
+        if (missing.length > 0) {
+          fileLog.info('backfill start', {
+            sessionId: state.sessionId,
+            closedTurns: closedTurns.length,
+            missing: missing.length,
+            backfillOnAttach: config.backfillOnAttach,
+          })
+        }
+        if (!config.backfillOnAttach) {
+          if (missing.length > 0) {
+            fileLog.info('backfill deferred', {
+              sessionId: state.sessionId,
+              closedTurns: closedTurns.length,
+              missing: missing.length,
+              durationMs: Date.now() - startedAt,
+            })
+          }
+          return
+        }
+        for (const turn of closedTurns) {
           if (hasLeafNode(state, turn)) continue
           await ensureLeaf(agent, state, turn, events)
+        }
+        if (missing.length > 0) {
+          const remaining = missing.filter(turn => !hasLeafNode(state, turn)).length
+          fileLog.info('backfill done', {
+            sessionId: state.sessionId,
+            closedTurns: closedTurns.length,
+            missing: missing.length,
+            created: missing.length - remaining,
+            remaining,
+            durationMs: Date.now() - startedAt,
+          })
         }
       } finally {
         state.backfillQueued = false
@@ -475,7 +663,10 @@ export async function apply(ctx, rawConfig) {
         return buildDigest(state)
       }, 'digest')
     } catch (error) {
-      logWarn(`context-history-tree: digest failed: ${errorMessage(error)}`)
+      logWarn(`context-history-tree: digest failed: ${errorMessage(error)}`, {
+        sessionId: agent.session.id,
+        error: errorMessage(error),
+      })
       digest = null
     }
     if (!digestSignal.aborted && digest === null) state.needsDigest = false
@@ -485,6 +676,13 @@ export async function apply(ctx, rawConfig) {
       content: [{ type: 'text', text: digest.text }],
       source: { kind: TREE_SOURCE_KIND },
     })
+    fileLog.info('digest injected', {
+      sessionId: agent.session.id,
+      selectedNodes: digest.ids.length,
+      messageTokens: digest.messageTokens,
+      budget: config.budgetTokens,
+      coverage: coverageLabel(state).trim(),
+    })
     // The digest is background for the new user message, not a new request;
     // put it before the claimed messages for this step.
     return { ...decision, messages: [message, ...decision.messages] }
@@ -492,6 +690,7 @@ export async function apply(ctx, rawConfig) {
 
   ctx.effect(() => async () => {
     unloading = true
+    fileLog.info('plugin unloading', { activeSessions: states.size })
     const entries = [...states.values()]
     for (const state of entries) state.abort.abort()
     await Promise.allSettled(entries.map(state => state.queue))
