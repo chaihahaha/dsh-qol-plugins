@@ -108,9 +108,9 @@ function collectDirectories(roots, depth, maxDirs, skipDirs) {
  * }} options - directories to start from, how far below them to watch, how many
  *   directories to watch at most, entry names never descended into, the wait for
  *   in-flight events, and the failure reporter.
- * @returns {{ stop: () => Promise<string[]>, baseline: Map<string, number> } | undefined}
- *   the watcher and the entry times recorded before it started, or `undefined`
- *   when no directory could be watched at all.
+ * @returns {{ stop: () => Promise<string[]>, read: () => string[], baseline: Map<string, number> } | undefined}
+ *   the watcher, a non-destructive snapshot, and the entry times recorded
+ *   before it started, or `undefined` when no directory could be watched at all.
  */
 export function startWatcher({ roots, depth, maxDirs, skipDirs, graceMs, onError }) {
   const changed = new Set()
@@ -157,6 +157,13 @@ export function startWatcher({ roots, depth, maxDirs, skipDirs, graceMs, onError
   let stopped = false
   return {
     baseline,
+    /**
+     * Report what changed so far without waiting or closing the watches.
+     * @returns {string[]} absolute paths the kernel has reported so far.
+     */
+    read() {
+      return [...changed]
+    },
     /**
      * Wait for in-flight events, stop watching, and report what changed.
      * @returns {Promise<string[]>} absolute paths the kernel reported.

@@ -9,7 +9,8 @@
  * @module bash-history/tool
  */
 
-import { isAbsolute, resolve } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { runHistoryQuery } from './query.mjs'
 
 /** Actions the tool accepts. */
@@ -151,6 +152,37 @@ function currentDirectory(ctx, session) {
 }
 
 /**
+ * Resolve a path through its longest existing prefix.
+ *
+ * Stored file and cwd paths are canonical (`realpath`). A symlinked session
+ * directory or a file removed after the command would otherwise miss the exact
+ * match and fall back to name-only attribution. Resolving the existing prefix
+ * keeps a deleted target on its canonical spelling too.
+ * @param {string} path - absolute path.
+ * @returns {Promise<string>} the canonical path, or the best available prefix.
+ */
+async function canonicalPath(path) {
+  try {
+    return await realpath(path)
+  } catch {
+    // Fall through to the existing prefix; a removed file is still queryable.
+  }
+  let current = resolve(path)
+  const suffix = []
+  while (true) {
+    const parent = dirname(current)
+    if (parent === current) return current
+    suffix.unshift(basename(current))
+    current = parent
+    try {
+      return join(await realpath(current), ...suffix)
+    } catch {
+      // Keep walking toward an existing ancestor.
+    }
+  }
+}
+
+/**
  * Build the `bash_history` tool definition.
  * @param {{
  *   ctx: any,
@@ -166,8 +198,8 @@ export function createHistoryTool({ ctx, config, store, recorder }) {
     description: 'Recall shell commands this session already ran: each command\'s time, working directory, exit status, '
       + 'session event seq, and the files it wrote, observed rather than guessed: a Python program reports the exact paths '
       + 'its own file API touched, including names it assembled at run time. History is stored outside the session log, so it survives context compaction. Use it to recover what '
-      + 'you did before compaction, to find which command created or overwrote a file, or to get the seq that '
-      + 'session_event_read needs to reopen that part of the conversation.',
+      + 'you did before compaction, to find which command created or overwrote a file, or to get the seq for the '
+      + 'optional session-search tools that reopen that part of the conversation.',
     parameters: PARAMETERS,
     output: {
       schema: { type: 'string' },
@@ -181,12 +213,24 @@ export function createHistoryTool({ ctx, config, store, recorder }) {
       if (typeof sessionId !== 'string' || sessionId === '') {
         throw new Error('bash_history needs a session; call it from an agent turn')
       }
-      const cwd = currentDirectory(ctx, session)
+      const cwd = await canonicalPath(currentDirectory(ctx, session))
       if (request.action === 'file') {
-        request.path = isAbsolute(request.path) ? resolve(request.path) : resolve(cwd, request.path)
+        const resolved = isAbsolute(request.path) ? resolve(request.path) : resolve(cwd, request.path)
+        request.path = await canonicalPath(resolved)
+      }
+      let sessionReaders = { read: true, search: true }
+      if (typeof ctx.tools?.get === 'function') {
+        try {
+          sessionReaders = {
+            read: ctx.tools.get('session_event_read') !== undefined,
+            search: ctx.tools.get('session_event_search') !== undefined,
+          }
+        } catch {
+          // An older inspector without get() keeps the previous behavior.
+        }
       }
       return await runHistoryQuery(
-        { config, store, sessionId, cwd, metrics: recorder.metrics() },
+        { config, store, sessionId, cwd, metrics: recorder.metrics(), sessionReaders },
         request,
       )
     },

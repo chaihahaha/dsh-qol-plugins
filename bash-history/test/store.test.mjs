@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { createStore, sessionDirectoryName } from '../store.mjs'
+import { createStore, dayOf, sessionDirectoryName } from '../store.mjs'
 
 let workspace
 
@@ -144,4 +144,32 @@ test('keeps the window semantics when filtering by time', async () => {
   assert.equal(page.records.length, 50)
   assert.equal(page.complete, true)
   assert.ok(page.records.every(entry => entry.s >= since))
+})
+
+test('orders sessions by newest log activity, not the session directory mtime', async () => {
+  const root = join(workspace, 'activity')
+  const store = createStore({ root })
+  const old = 'old-but-active'
+  const fresh = 'new-but-idle'
+  const oldRecord = record(0, '/work')
+  const newRecord = record(1, '/work')
+  await store.appendSession(old, [oldRecord])
+  await store.appendSession(fresh, [newRecord])
+  const oldDir = join(root, sessionDirectoryName(old))
+  const newDir = join(root, sessionDirectoryName(fresh))
+  const oldTime = new Date(Date.now() - 60_000)
+  const newTime = new Date(Date.now() - 30_000)
+  const oldHeader = join(oldDir, 'session.json')
+  const newHeader = join(newDir, 'session.json')
+  const oldFile = join(oldDir, dayOf(oldRecord.s), 'commands.jsonl')
+  const newFile = join(newDir, dayOf(newRecord.s), 'commands.jsonl')
+  await utimes(oldDir, oldTime, oldTime)
+  await utimes(newDir, newTime, newTime)
+  await utimes(oldHeader, oldTime, oldTime)
+  await utimes(newHeader, oldTime, oldTime)
+  const now = new Date()
+  await utimes(oldFile, now, now)
+  await utimes(newFile, oldTime, oldTime)
+  const names = await store.listSessionIds({ limit: 10 })
+  assert.equal(names[0], sessionDirectoryName(old))
 })

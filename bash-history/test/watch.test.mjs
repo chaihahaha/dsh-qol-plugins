@@ -16,6 +16,14 @@ after(async () => {
 })
 
 /**
+ * Let FSEvents finish registering the watches created immediately before.
+ * @returns {Promise<void>} completion.
+ */
+function watcherReady() {
+  return new Promise(resolve => setTimeout(resolve, 100))
+}
+
+/**
  * Watch one root with the plugin's defaults.
  * @param {string} root - absolute directory to watch.
  * @param {Record<string, unknown>} [overrides] - fields to replace.
@@ -27,7 +35,7 @@ function watchRoot(root, overrides = {}) {
     depth: 3,
     maxDirs: 128,
     skipDirs: ['.git'],
-    graceMs: 200,
+    graceMs: 1000,
     onError: () => {},
     ...overrides,
   })
@@ -39,6 +47,7 @@ test('reports a file created in the watched root', async () => {
   const errors = []
   const watcher = watchRoot(directory, { onError: error => errors.push(error) })
   assert.ok(watcher, 'a watcher is returned for an existing directory')
+  await watcherReady()
   const target = join(directory, 'out.txt')
   await writeFile(target, 'x')
   const changed = await watcher.stop()
@@ -52,6 +61,7 @@ test('reports a file created below the root, up to the configured depth', async 
   await mkdir(nested, { recursive: true })
   const watcher = watchRoot(directory)
   assert.ok(watcher)
+  await watcherReady()
   const target = join(nested, 'deep.txt')
   await writeFile(target, 'x')
   const changed = await watcher.stop()
@@ -64,6 +74,7 @@ test('ignores a directory deeper than the configured depth', async () => {
   await mkdir(nested, { recursive: true })
   const watcher = watchRoot(directory, { depth: 1 })
   assert.ok(watcher)
+  await watcherReady()
   const target = join(nested, 'too-deep.txt')
   await writeFile(target, 'x')
   const changed = await watcher.stop()
@@ -76,6 +87,7 @@ test('does not descend into a skipped directory', async () => {
   await mkdir(inside, { recursive: true })
   const watcher = watchRoot(directory)
   assert.ok(watcher)
+  await watcherReady()
   const target = join(inside, 'pack')
   await writeFile(target, 'x')
   const changed = await watcher.stop()
@@ -100,6 +112,7 @@ test('stops collecting directories at the configured budget', async () => {
   for (const name of ['a', 'b', 'c']) await mkdir(join(directory, name), { recursive: true })
   const watcher = watchRoot(directory, { maxDirs: 1 })
   assert.ok(watcher)
+  await watcherReady()
   const target = join(directory, 'a', 'unwatched.txt')
   await writeFile(target, 'x')
   const changed = await watcher.stop()
@@ -121,6 +134,7 @@ test('stop is idempotent and reports the same paths', async () => {
   await mkdir(directory, { recursive: true })
   const watcher = watchRoot(directory, { graceMs: 100 })
   assert.ok(watcher)
+  await watcherReady()
   const target = join(directory, 'once.txt')
   await writeFile(target, 'x')
   const first = await watcher.stop()

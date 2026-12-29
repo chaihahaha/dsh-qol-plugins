@@ -52,5 +52,13 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => () => recorder.shutdown(resolved.flushTimeoutMs))
 
+  // Background shell jobs keep writing after the tool returns. Follow the
+  // optional jobs registry so their file attribution stays open until the job
+  // settles; a composition without it still records the base shell call.
+  ctx.inject(['jobs'], (jobCtx) => {
+    const detach = recorder.attachJobs(jobCtx.jobs)
+    jobCtx.effect(() => () => detach())
+  })
+
   ctx.logger.info?.(`bash-history: recording ${resolved.toolNames.join(', ')} under ${resolved.root}`)
 }

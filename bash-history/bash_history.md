@@ -7,19 +7,19 @@ compaction 之后回溯。存储位置 `$DSH_HOME/bash_his/`，不依赖 session
 
 | 文件 | 行数 | 职责 | 关键导出 |
 | --- | ---: | --- | --- |
-| `index.mjs` | 55 | Cordis 插件入口，把各模块接起来 | `name`、`inject`、`apply` |
+| `index.mjs` | 64 | Cordis 插件入口，把各模块接起来 | `name`、`inject`、`apply` |
 | `config.mjs` | 212 | 配置解析与校验，所有默认值集中在这里 | `DEFAULTS`、`resolveConfig`、`resolveDshHome` |
-| `recorder.mjs` | 474 | 监听 `tools/execute` / `tools/result`，装 hook、开 watcher、组装记录、后台落盘 | `createRecorder` |
-| `hook/sitecustomize.py` | 188 | 在 Python 进程内包裹文件写入 API，把真实路径追加进 trace | — |
-| `trace.mjs` | 76 | 读一次 trace，逐行容错解析，读完删除 | `readTrace` |
-| `watch.mjs` | 177 | 一次命令期间的有界多目录 `fs.watch` | `startWatcher` |
-| `store.mjs` | 450 | 按天分目录的持久化与流式扫描 | `createStore`、`dayOf`、`sessionDirectoryName` |
-| `query.mjs` | 429 | `list` / `search` / `file` / `stats` 的查询与渲染 | `runHistoryQuery`、`formatTimestamp` |
-| `tool.mjs` | 194 | `bash_history` 工具定义、参数校验 | `createHistoryTool`、`readRequest` |
-| `test/hook.test.mjs` | 146 | 真跑 `python3`，验证 hook 报什么、不报什么 | — |
-| `test/watch.test.mjs` | 130 | watcher 的事件收集、深度/预算/跳过与失败退化 | — |
-| `test/plugin.test.mjs` | 463 | 端到端：监听器 → 落盘 → 工具输出 | — |
-| `test/store.test.mjs` | 147 | 存储层：跨天拆分、窗口跳过、预算截断 | — |
+| `recorder.mjs` | 636 | 监听 `tools/execute` / `tools/result`，装 hook、开 watcher、组装记录、后台落盘 | `createRecorder` |
+| `hook/sitecustomize.py` | 205 | 在 Python 进程内包裹文件写入 API，把真实路径追加进 trace | — |
+| `trace.mjs` | 78 | 读一次 trace，逐行容错解析，读完删除 | `readTrace` |
+| `watch.mjs` | 184 | 一次命令期间的有界多目录 `fs.watch` | `startWatcher` |
+| `store.mjs` | 490 | 按天分目录的持久化与流式扫描 | `createStore`、`dayOf`、`sessionDirectoryName` |
+| `query.mjs` | 501 | `list` / `search` / `file` / `stats` 的查询与渲染 | `runHistoryQuery`、`formatTimestamp` |
+| `tool.mjs` | 238 | `bash_history` 工具定义、参数校验 | `createHistoryTool`、`readRequest` |
+| `test/hook.test.mjs` | 197 | 真跑 `python3`，验证 hook 报什么、不报什么 | — |
+| `test/watch.test.mjs` | 144 | watcher 的事件收集、深度/预算/跳过与失败退化 | — |
+| `test/plugin.test.mjs` | 655 | 端到端：监听器 → 落盘 → 工具输出 | — |
+| `test/store.test.mjs` | 175 | 存储层：跨天拆分、窗口跳过、预算截断 | — |
 
 插件目录之外还有两个文件：
 
@@ -99,8 +99,9 @@ bash_history(action, ...)
 `mkdir` 好）。shell 执行器每次重建 `DSH_*` 快照，所以：
 
 - 模型 shell 调用 → 有 `DSH_TRACE_FILE` → hook 生效。
-- harness 内部启动的其它 Python（MCP server、子 agent）→ 没有该变量 → hook
-  只做一次 `os.environ.get` 就退出，零副作用。
+- harness 内部启动的其它 Python（MCP server、子 agent）→ 没有该变量 → 不打开
+  trace、不包裹写入 API；但 `sitecustomize` 仍会按 CPython 的规则把已有的系统/用户
+  `sitecustomize` 执行一次。
 
 hook 包裹的写入入口：
 
@@ -112,8 +113,11 @@ hook 包裹的写入入口：
 | `os.rename`、`os.replace`、`os.link`、`os.symlink` | **目标** |
 | `shutil.copyfile`/`copy`/`copy2`/`move` | **目标** |
 
-于是 `torch.save`、`numpy.save`、`json.dump`、`csv.writer`、`pathlib.write_text`
-这类都覆盖到了，因为它们最终都调用 `open`。
+于是 `numpy.save`、`json.dump`、`csv.writer`、`pathlib.write_text` 这类都覆盖
+到了，因为它们最终都调用 `open`。`torch.save` 的默认 zip 格式由 C++ 的
+`PyTorchFileWriter` 直接写文件，不经过 Python 的 `open`，因此 Python hook 看不到；
+目录 watcher 只能在 `watchDepth` 范围内兜底。传
+`_use_new_zipfile_serialization=False` 时它走 Python I/O，可以被 hook 记录。
 
 写路径用 `os.path.abspath` 解析，所以程序 `os.chdir` 之后的相对路径也会落到
 正确的绝对路径上。
@@ -123,9 +127,12 @@ hook 的三条硬约束：
 1. **绝不打断被观测的进程**：每个 wrapper 用 `try/except` 包住自己的上报逻辑，
    失败就静默跳过。
 2. **绝不递归**：trace 的文件描述符在任何包裹之前用原始 `os.open` 打开，上报走
-   `os.write`，再配一个 `_inside` 重入标志。
+   `os.write`；重入标志用 `threading.local()`，避免多个线程并发写文件时互相
+   吞掉报告。
 3. **不吞掉用户自己的 `sitecustomize`**：导入时先在 `sys.path` 上找别的
-   `sitecustomize.py`，找到就把它执行掉。
+   `sitecustomize.py`，找到就用 `importlib` 按文件路径加载它，而不是在 hook 目录
+   仍在 `sys.path` 最前面时再次 `__import__("sitecustomize")`；后者会递归到
+   递归上限、泄漏大量 trace 文件描述符，并让系统/用户 `sitecustomize` 根本不执行。
 
 ### `fs.watch` 兜底
 
@@ -201,7 +208,18 @@ macOS 上是 `/private/var/...`），watcher 用 session 记录的 cwd（`/var/.
   `xargs`/`find -exec` 起的子进程仍然受上面两条限制。
 
 工具在找不到归因时会**如实说明**这一点，并提示改用有界的 `find -newermt`
-或 `session_event_search` 按时间查对话。
+或可用的 session-search 工具按时间查对话。
+
+### 后台任务与最终更新
+
+后台（`kind: "background"`）或超时后提升（`kind: "promoted"`）的 shell 调用在
+工具返回后仍在写文件。插件在 base 记录写入时保留 watcher 和 trace，等可选的
+`ctx.jobs` 服务发出 `settled` / `removed` 事件时再读取完整写入集合，追加一条
+最终更新记录：`u: 1`、结算时间 `e`、可解析出的退出码 `x`，以及与 base 共用的
+`id`。查询层按 `id` 合并 base 和 update，所以一条后台命令仍然只显示一次，且
+文件归因覆盖到任务真正结束。若 harness 退出或 jobs 服务卸载时任务还在跑，插件
+会在 shutdown/detach 时用当前观察结果写最终更新。没有 jobs 服务时退回旧行为：
+只在工具返回时记录已经观测到的文件。
 
 ### rtk 不是文件写入拦截器
 
@@ -255,6 +273,8 @@ rtk（`github.com/rtk-ai/rtk`）压缩的是**命令输出**：它通过 agent �
 | `cwd` | 实际工作目录（已 `realpath`） |
 | `cmd` | 命令原文 |
 | `q` | 调用发生时的 session 事件 `seq`，回到对话的指针 |
+| `id` | 后台调用的执行标识，base 与最终更新共用 |
+| `u` | `1` 表示这是后台调用的最终更新；查询时与同 `id` 的 base 合并 |
 | `x` | 退出码；`null` 表示被信号终止 |
 | `to` / `ab` / `bg` | 超时 / 中止 / 后台 |
 | `job` | 后台任务 id |
@@ -277,6 +297,9 @@ session_event_search { "session_id": "...", "time_from": "...", "time_to": "..."
 ```
 
 这两个工具来自 `@deepseek-ai/dsh-experimental-session-search` bundle，默认关闭。
+插件只在检测到对应工具已注册时才输出指针行；两者都不可用时省略指针，`q` 仍
+保留在记录里。`list`、`search`、`file` 的输出按同一个 `id` 合并后台 base 与
+最终更新。
 
 ## 配置
 
@@ -319,16 +342,19 @@ trace 目录不用管：读完即删，残留只会出现在 harness 崩溃时�
 cd ~/.dsh/plugins/bash-history && node --test test/*.test.mjs
 ```
 
-31 项，覆盖：真跑 `python3` 验证 hook 报出精确路径（含运行时拼的名字、
+45 项，覆盖：真跑 `python3` 验证 hook 报出精确路径（含运行时拼的名字、
 `chdir` 后的相对路径、`rename`/`move` 目标）、只读不报、无 `DSH_TRACE_FILE`
-时零副作用、`-S` 绕过、标准库不受影响；watcher 的事件收集、递归、目录不存在
-时退化；端到端从注入环境到落盘（真 `python3`）、重跑覆盖同名文件、目录去重、
-`realpath` 规范化、跨午夜拆目录、窗口跳过整天、字节与时间预算截断、产出者远在
-最近窗口之外仍能归因、`seq` 指针。
+时零副作用、`-S` 绕过、标准库不受影响、被遮蔽的 `sitecustomize` 会执行且不泄漏
+文件描述符、多线程并发写不丢报告；watcher 的事件收集、递归、目录不存在时退化；
+端到端从注入环境到落盘（真 `python3`）、重跑覆盖同名文件、目录去重、`realpath`
+规范化、跨午夜拆目录、窗口跳过整天、字节与时间预算截断、产出者远在最近窗口之外
+仍能归因、后台任务结算后的最终更新与查询合并、缺 `files` 记录不再崩、符号链接
+cwd、目录精确匹配、session 活跃度排序、无 session-search 工具时省略指针、`seq`
+指针。
 
 ## 建议阅读顺序
 
-1. `index.mjs` — 49 行，看清装配关系。
+1. `index.mjs` — 64 行，看清装配关系。
 2. `recorder.mjs` — 记录怎么产生、hook 怎么接进去、watcher 怎么开。
 3. `hook/sitecustomize.py` — 文件归因的主路径：包裹了哪些 API、为什么不会递归。
 4. `watch.mjs` + `trace.mjs` — 兜底观测与 trace 读取。

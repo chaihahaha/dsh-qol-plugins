@@ -28,9 +28,11 @@ async function discard(path) {
  * Read the paths one Python process reported, then delete the trace file.
  * @param {string} path - absolute trace file path.
  * @param {number} maxBytes - most of the file to read.
+ * @param {{ keep?: boolean }} [options] - keep the file for a later final read
+ *   when a background job is still running.
  * @returns {Promise<string[]>} absolute paths in report order, deduplicated.
  */
-export async function readTrace(path, maxBytes) {
+export async function readTrace(path, maxBytes, options = {}) {
   if (typeof path !== 'string' || path === '') return []
   let info
   try {
@@ -41,7 +43,7 @@ export async function readTrace(path, maxBytes) {
   if (!info.isFile()) return []
   const size = Math.min(info.size, maxBytes)
   if (size <= 0) {
-    await discard(path)
+    if (options.keep !== true) await discard(path)
     return []
   }
   let text
@@ -57,7 +59,7 @@ export async function readTrace(path, maxBytes) {
   } catch {
     return []
   }
-  await discard(path)
+  if (options.keep !== true) await discard(path)
   const paths = []
   for (const line of text.split('\n')) {
     if (line === '') continue

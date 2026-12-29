@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -25,12 +25,12 @@ after(async () => {
 /**
  * Run one Python program with the hook on `PYTHONPATH`.
  * @param {string} code - program text.
- * @param {{ cwd?: string, trace?: string, args?: string[] }} [options] - working
- *   directory, trace file, and interpreter flags.
- * @returns {Promise<{ status: number | null, stderr: string }>} the outcome.
+ * @param {{ cwd?: string, trace?: string, args?: string[], pythonPath?: string }} [options] -
+ *   working directory, trace file, interpreter flags, and PYTHONPATH.
+ * @returns {Promise<{ status: number | null, stderr: string, stdout: string }>} the outcome.
  */
 function runPython(code, options = {}) {
-  const env = { ...process.env, PYTHONPATH: HOOK_DIRECTORY }
+  const env = { ...process.env, PYTHONPATH: options.pythonPath ?? HOOK_DIRECTORY }
   if (options.trace !== undefined) env.DSH_TRACE_FILE = options.trace
   else Reflect.deleteProperty(env, 'DSH_TRACE_FILE')
   return new Promise((resolveRun, rejectRun) => {
@@ -40,7 +40,7 @@ function runPython(code, options = {}) {
       encoding: 'utf8',
     })
     if (child.error !== undefined) rejectRun(child.error)
-    else resolveRun({ status: child.status, stderr: child.stderr })
+    else resolveRun({ status: child.status, stderr: child.stderr, stdout: child.stdout })
   })
 }
 
@@ -143,4 +143,55 @@ test('a program started with -S bypasses the hook', { skip: SKIP }, async () => 
   const { status } = await runPython('open("out.txt", "w").write("x")', { cwd: project, trace, args: ['-S'] })
   assert.equal(status, 0)
   await assert.rejects(readFile(trace, 'utf8'), /ENOENT/, '-S skips site, so no hook runs')
+})
+
+test('chains to another sitecustomize without recursing or leaking descriptors', { skip: SKIP || (process.platform === 'win32' ? 'POSIX /dev/fd required' : false) }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'chain-')))
+  const other = await mkdtemp(join(workspace, 'other-sitecustomize-'))
+  const marker = join(other, 'ran.txt')
+  await writeFile(
+    join(other, 'sitecustomize.py'),
+    `open(${JSON.stringify(marker)}, 'w').write('ran')\n`,
+  )
+  const code = "import os\nprint(len(os.listdir('/dev/fd')))"
+  const baselineRun = await runPython(code, { cwd: project, pythonPath: other })
+  assert.equal(baselineRun.status, 0)
+  const baselineFds = Number(baselineRun.stdout.trim())
+  await rm(marker, { force: true })
+  const trace = join(workspace, 'chain.jsonl')
+  const hookedRun = await runPython(code, {
+    cwd: project,
+    trace,
+    pythonPath: `${HOOK_DIRECTORY}${delimiter}${other}`,
+  })
+  assert.equal(hookedRun.status, 0)
+  assert.equal(await readFile(marker, 'utf8'), 'ran', 'the shadowed sitecustomize ran')
+  const hookedFds = Number(hookedRun.stdout.trim())
+  assert.ok(hookedFds <= baselineFds + 2, `expected about ${baselineFds} descriptors, got ${hookedFds}`)
+})
+
+test('reports writes from concurrent Python threads', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'threads-')))
+  const trace = join(workspace, 'threads.jsonl')
+  const threads = 8
+  const perThread = 8
+  const code = [
+    'import threading',
+    'def work(i):',
+    '    for j in range(8):',
+    '        with open(f"{i}_{j}.txt", "w") as f:',
+    '            f.write("x")',
+    'workers = [threading.Thread(target=work, args=(i,)) for i in range(8)]',
+    'for worker in workers: worker.start()',
+    'for worker in workers: worker.join()',
+  ].join('\n')
+  const { status } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0)
+  const paths = new Set(await tracePaths(trace))
+  for (let i = 0; i < threads; i++) {
+    for (let j = 0; j < perThread; j++) {
+      const expected = join(project, `${i}_${j}.txt`)
+      assert.ok(paths.has(expected), `expected ${expected} in the trace`)
+    }
+  }
 })

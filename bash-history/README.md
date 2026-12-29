@@ -21,7 +21,8 @@ bash_his/
     2026-12-04/commands.jsonl
 ```
 
-One record per completed `bash`/`pwsh` call, about 200 bytes:
+One record per completed `bash`/`pwsh` call, about 200 bytes; a background call
+adds a final update when its job settles:
 
 ```json
 {"v":1,"t":"bash","s":1764749521000,"e":1764749521500,"cwd":"/work/project",
@@ -35,6 +36,9 @@ One record per completed `bash`/`pwsh` call, about 200 bytes:
   hook inside the process and a bounded directory watch outside it. A re-run that
   overwrites an output is recorded as its own entry, so a file's full write
   history survives.
+- `id` / `u` — a background call has an `id` shared by its base record and final
+  update; `u: 1` marks the final update. Queries collapse the pair, so one call
+  is still one answer.
 
 Nothing here is written on the reply path: the `tools/result` listener only
 queues a record, and a background drain performs the I/O.
@@ -110,11 +114,13 @@ instead of silently recording nothing.
 
 ## Reading the conversation around a command
 
-`bash_history` reports the `seq` of each call. The companion tools
-`session_event_read` and `session_event_search` (from the
-`@deepseek-ai/dsh-experimental-session-search` bundle) read the durable session
+`bash_history` reports the `seq` of each call. When the
+`@deepseek-ai/dsh-experimental-session-search` bundle is enabled, its
+`session_event_read` and `session_event_search` tools read the durable session
 log by `seq` or by `time_from`/`time_to`, so the agent can recover the turns of
-that hour without loading the log.
+that hour without loading the log. When those tools are not mounted, the
+pointer line is omitted and the record's `seq` remains available for a later
+reader.
 
 ## How a file is attributed
 
@@ -127,13 +133,19 @@ imports it at startup in every `python` the harness runs. It wraps `open`,
 `os.link`, `os.symlink`, and `shutil.copy*`/`move`, and appends the exact path of
 each write to a per-call trace file. A name assembled at run time
 (`f"runs/exp{i}/step_{s}.pt"`, `os.path.join(OUT, name)`) is reported exactly,
-because the name is known when the write happens. `torch.save`, `numpy.save`,
-`json.dump`, and `pathlib.write_text` all reach `open`, so they are covered.
+because the name is known when the write happens. `numpy.save`, `json.dump`,
+and `pathlib.write_text` reach `open` and are covered. `torch.save`'s default
+zip format writes through the C++ `PyTorchFileWriter`, not Python's `open`, so
+the hook does not see that path; the watcher catches it only within its depth.
+Saving with `_use_new_zipfile_serialization=False` uses Python I/O and is
+covered by the hook.
 
 This needs no script edit, no binary patch, and no root: `site` imports
 `sitecustomize` from `sys.path`, and `PYTHONPATH` is inherited by every child.
 Each model shell call gets its own trace path through the harness's `shellEnv`
-registry, so a Python process started outside one installs nothing.
+registry, so a Python process started outside one gets no trace file and installs
+no write wrappers. The module still chains to any existing `sitecustomize`, so a
+system or user copy runs as it normally would.
 
 **A bounded `fs.watch`.** A set of non-recursive watches over the session
 directory for the duration of the command catches what never reaches Python's
@@ -157,21 +169,30 @@ directory itself is never reported.
 A subdirectory created while the command runs is reported as one entry but is
 not watched, so files written inside it during the same command are missed.
 
+A background or promoted call keeps its trace file and watcher open after the
+tool returns. The base record is written immediately; when the job settles, the
+plugin appends a final update with the settlement time, its exit status when the
+job reports one, and the cumulative file list. Queries collapse the base and
+update by `id`.
+
 A re-run that overwrites an output is a new record: the same path maps to
 different commands at different times, and `action: "file"` lists them newest
 first, so the oldest is the creator and the newest explains the current content.
 
 ## Known limitations
 
-- A file written by a C extension (`h5py`, `cv2.imwrite`, `pyarrow`) never reaches
-  Python's file API, so the hook cannot see it. The watcher catches it within
-  `watchDepth` levels of the session directory, not deeper.
+- A file written outside Python's file API — a C extension (`h5py`, `cv2.imwrite`,
+  `pyarrow`) or `torch.save`'s default zip writer — never reaches the hook. The
+  watcher catches it within `watchDepth` levels of the session directory, not
+  deeper.
 - A write beyond `watchDepth` levels or past the `watchMaxDirs` budget is outside
   the watcher. Raising either costs `inotify` quota and walk time.
-- A process started with `python -S` skips `site`, so it installs no hook.
+- A process started with `python -S` skips `site`, and `python -I` ignores
+  `PYTHONPATH`; either installs no hook.
 - A file deleted before the record is written is not recorded.
 - Parallel tool results in one batch share a `seq`; read the surrounding window.
-- `scope: "all"` covers at most `queryMaxSessions` sessions, newest first.
+- `scope: "all"` covers at most `queryMaxSessions` sessions, most recently
+  active first.
 - A record is filed under the local day of its start time, so a command running
   across midnight lands in the day it started.
 

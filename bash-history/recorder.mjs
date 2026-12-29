@@ -23,6 +23,7 @@ import { mkdirSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { sessionDirectoryName } from './store.mjs'
 import { readTrace } from './trace.mjs'
 import { startWatcher } from './watch.mjs'
 
@@ -76,8 +77,14 @@ export function createRecorder({ ctx, config, store }) {
   const starts = new Map()
   /** Call id to the watcher and baseline of a call that is still running. */
   const watchers = new Map()
+  /** Job id to the base record, watcher, and trace still being observed. */
+  const jobTracks = new Map()
   /** Records waiting for a background write. */
   const pending = []
+  /** The optional job registry used to learn when a background command ends. */
+  let jobsService
+  /** Disposer for the job-event subscription. */
+  let jobUnsubscribe
   let drainPromise = null
   let closed = false
   let dropped = 0
@@ -95,6 +102,114 @@ export function createRecorder({ ctx, config, store }) {
       const message = error instanceof Error ? error.message : String(error)
       ctx.logger.warn(`bash-history: ${message}`)
     }
+  }
+
+  /**
+   * Whether a job projection has reached a terminal state.
+   * @param {any} job - job projection.
+   * @returns {boolean} true when no further writes can arrive.
+   */
+  function isTerminalJob(job) {
+    if (job === null || typeof job !== 'object') return false
+    if (typeof job.finishedAt === 'number') return true
+    return job.status !== 'running' && job.status !== 'stopping'
+  }
+
+  /**
+   * Outcome fields a settled background job contributes to its final record.
+   * @param {any} job - terminal job projection, when available.
+   * @returns {{ e?: number, x?: number | null }} fields to merge.
+   */
+  function jobRecordFields(job) {
+    const fields = {}
+    if (job === null || typeof job !== 'object') return fields
+    if (typeof job.finishedAt === 'number') fields.e = job.finishedAt
+    const detail = typeof job.detail === 'string' ? job.detail : ''
+    const exit = /(?:^|; )exit code: (-?\d+)/.exec(detail)
+    if (exit !== null) fields.x = Number(exit[1])
+    else if (job.status === 'killed' || /^(?:signal:|killed)/.test(detail)) fields.x = null
+    return fields
+  }
+
+  /**
+   * Stop observing one background job and append its final update record.
+   *
+   * The base record was written when the tool returned. The update carries the
+   * final end time, the exit status when the job projection exposes one, and
+   * the cumulative write attribution. `u: 1` marks it for query coalescing.
+   * @param {string} jobId - job identity.
+   * @param {any} [job] - terminal projection from an event or lookup.
+   * @returns {void}
+   */
+  function finalizeJob(jobId, job) {
+    const track = jobTracks.get(jobId)
+    if (track === undefined) return
+    jobTracks.delete(jobId)
+    const baseEnd = typeof track.record.e === 'number' ? track.record.e : 0
+    const end = typeof job?.finishedAt === 'number' ? job.finishedAt : Date.now()
+    const update = {
+      ...track.record,
+      u: 1,
+      e: Math.max(baseEnd, end),
+      ...jobRecordFields(job),
+    }
+    enqueue(track.sessionId, update, track.watch, track.trace)
+  }
+
+  /**
+   * Start following job events so a background command's later writes are seen.
+   *
+   * The jobs registry is optional; when it is absent a background record still
+   * records what was observed when the tool returned, as before.
+   * @param {any} jobs - the `ctx.jobs` service.
+   * @returns {() => void} disposer that stops following this service.
+   */
+  function attachJobs(jobs) {
+    if (jobs === null || jobs === undefined || typeof jobs.events?.subscribe !== 'function') {
+      return () => {}
+    }
+    detachJobs()
+    jobsService = jobs
+    try {
+      jobUnsubscribe = jobs.events.subscribe({ owners: 'all' }, (event) => {
+        if (event?.type === 'settled' || event?.type === 'removed') {
+          finalizeJob(event.job?.id, event.job)
+        }
+      })
+    } catch (error) {
+      jobsService = undefined
+      report(error)
+      return () => {}
+    }
+    return () => {
+      if (jobsService === jobs) detachJobs()
+    }
+  }
+
+  /**
+   * Stop following job events and finalize every still-tracked background call.
+   * @returns {void}
+   */
+  function detachJobs() {
+    const service = jobsService
+    for (const track of [...jobTracks.values()]) {
+      let view
+      try {
+        view = service?.get?.(track.jobId, track.sessionId)
+      } catch {
+        view = undefined
+      }
+      finalizeJob(track.jobId, view)
+    }
+    if (jobUnsubscribe !== undefined) {
+      try {
+        jobUnsubscribe()
+      } catch {
+        // The registry may already be disposed.
+      }
+      jobUnsubscribe = undefined
+    }
+    jobsService = undefined
   }
 
   /**
@@ -118,7 +233,7 @@ export function createRecorder({ ctx, config, store }) {
    */
   function tracePathFor(sessionId, callId) {
     const safe = String(callId).replace(/[^A-Za-z0-9._-]/g, '_')
-    return join(config.traceDir, sessionId, `${safe}.jsonl`)
+    return join(config.traceDir, sessionDirectoryName(sessionId), `${safe}.jsonl`)
   }
 
   /**
@@ -233,15 +348,19 @@ export function createRecorder({ ctx, config, store }) {
   function capture(exec, result) {
     const args = exec.arguments
     const command = args !== null && typeof args === 'object' && typeof args.command === 'string' ? args.command : undefined
-    if (command === undefined || command.trim() === '') return
     const session = exec.agent?.session
     const sessionId = sessionIdOf(exec)
-    if (sessionId === undefined) return
-    const endedAt = Date.now()
     const startedAt = starts.get(exec.callId)
     starts.delete(exec.callId)
     const watch = watchers.get(exec.callId)
     watchers.delete(exec.callId)
+    if (command === undefined || command.trim() === '' || sessionId === undefined) {
+      // The start listener opened a watcher before validation could reject the
+      // call. Drop it even though no record can be built.
+      if (watch !== undefined) void watch.watcher.stop()
+      return
+    }
+    const endedAt = Date.now()
     const value = result.isError === true ? undefined : result.value
     const record = {
       v: 1,
@@ -268,6 +387,27 @@ export function createRecorder({ ctx, config, store }) {
       record.err = result.error.info.code
     }
     const trace = config.pythonHook ? tracePathFor(sessionId, exec.callId) : undefined
+    const jobId = value !== null && typeof value === 'object'
+      && (value.kind === 'background' || value.kind === 'promoted')
+      && typeof value.jobId === 'string'
+      ? value.jobId
+      : undefined
+    if (jobId !== undefined && jobsService !== undefined && typeof jobsService.get === 'function') {
+      // A background command keeps writing after the tool returns. Record what
+      // it has written so far, keep the watcher and trace open, and append the
+      // final update when the job settles.
+      record.id = exec.callId
+      jobTracks.set(jobId, { jobId, sessionId, record, watch, trace })
+      enqueue(sessionId, record, watch, trace, { keepTrace: true, snapshotWatch: true })
+      try {
+        const view = jobsService.get(jobId, sessionId)
+        if (isTerminalJob(view)) finalizeJob(jobId, view)
+      } catch {
+        // The job settled and disappeared before this observer looked it up.
+        finalizeJob(jobId, undefined)
+      }
+      return
+    }
     enqueue(sessionId, record, watch, trace)
   }
 
@@ -275,12 +415,15 @@ export function createRecorder({ ctx, config, store }) {
    * Append one record to the write queue, dropping the oldest under backpressure.
    * @param {string} sessionId - durable session id.
    * @param {object} record - the record to persist.
-   * @param {{ watcher: { stop: () => Promise<string[]> }, baseline: Map<string, number> } | undefined} watch
+   * @param {{ watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, number> } | undefined} watch
    *   the watcher and its baseline while the command executed.
    * @param {string | undefined} trace - the trace file the Python hook wrote.
+   * @param {{ keepTrace?: boolean, snapshotWatch?: boolean }} [options] - for a
+   *   background base record, leave the trace file and watcher running for the
+   *   later final update.
    * @returns {void}
    */
-  function enqueue(sessionId, record, watch, trace) {
+  function enqueue(sessionId, record, watch, trace, options = {}) {
     if (closed) return
     if (pending.length >= config.maxQueuedRecords) {
       pending.shift()
@@ -289,7 +432,14 @@ export function createRecorder({ ctx, config, store }) {
         ctx.logger.warn(`bash-history: write queue full, ${dropped} record(s) dropped`)
       }
     }
-    pending.push({ sessionId, record, watch, trace })
+    pending.push({
+      sessionId,
+      record,
+      watch,
+      trace,
+      keepTrace: options.keepTrace === true,
+      snapshotWatch: options.snapshotWatch === true,
+    })
     kick()
   }
 
@@ -376,17 +526,23 @@ export function createRecorder({ ctx, config, store }) {
    * The hook's report comes first because it names the exact file a Python
    * write targeted, including one assembled at run time. The watcher then adds
    * anything written outside Python's file API.
-   * @param {{ watch?: { watcher: { stop: () => Promise<string[]> }, baseline: Map<string, number> },
-   *   trace?: string }} item - queued record.
+   * @param {{ watch?: { watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, number> },
+   *   trace?: string, keepTrace?: boolean, snapshotWatch?: boolean }} item - queued record.
    * @returns {Promise<string[]>} the paths to store.
    */
   async function observeFiles(item) {
     const files = []
     if (item.trace !== undefined) {
-      files.push(...await confirmFiles(await readTrace(item.trace, config.maxTraceBytes), undefined))
+      files.push(...await confirmFiles(
+        await readTrace(item.trace, config.maxTraceBytes, { keep: item.keepTrace === true }),
+        undefined,
+      ))
     }
     if (item.watch !== undefined) {
-      files.push(...await confirmFiles(await item.watch.watcher.stop(), item.watch.baseline))
+      const paths = item.snapshotWatch === true
+        ? item.watch.watcher.read()
+        : await item.watch.watcher.stop()
+      files.push(...await confirmFiles(paths, item.watch.baseline))
     }
     return dropCoveredDirectories([...new Set(files)]).slice(0, config.maxTrackedFiles)
   }
@@ -428,6 +584,15 @@ export function createRecorder({ ctx, config, store }) {
    * @returns {Promise<void>} completion.
    */
   async function shutdown(timeoutMs) {
+    for (const track of [...jobTracks.values()]) {
+      let view
+      try {
+        view = jobsService?.get?.(track.jobId, track.sessionId)
+      } catch {
+        view = undefined
+      }
+      finalizeJob(track.jobId, view)
+    }
     closed = true
     for (const watch of watchers.values()) void watch.watcher.stop()
     watchers.clear()
@@ -466,6 +631,7 @@ export function createRecorder({ ctx, config, store }) {
       }
     },
     shutdown,
+    attachJobs,
     tracePathFor,
     metrics() {
       return { queued: pending.length, dropped, failures }

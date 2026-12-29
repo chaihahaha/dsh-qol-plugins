@@ -76,6 +76,59 @@ function displayPath(path, cwd) {
 }
 
 /**
+ * Whether one representation of a record is newer than another.
+ *
+ * A background call starts with a base record and appends a final update when
+ * its job settles. The update has the same start time and id; its end time is
+ * the settlement time. A `u: 1` update wins a tie so an immediately settled job
+ * still replaces its base.
+ * @param {any} left - candidate record.
+ * @param {any} right - record to compare against.
+ * @returns {boolean} whether `left` should replace `right`.
+ */
+function isLaterRecord(left, right) {
+  const leftEnd = typeof left.e === 'number' ? left.e : 0
+  const rightEnd = typeof right.e === 'number' ? right.e : 0
+  if (leftEnd !== rightEnd) return leftEnd > rightEnd
+  return left.u === 1 && right.u !== 1
+}
+
+/**
+ * Collapse a background call's base and final update into one record.
+ *
+ * The base record is written when the tool returns and the update when the job
+ * settles, both under `<session>/<day>/commands.jsonl`. Queries should show one
+ * command with the final file attribution, not two. Records without an `id`
+ * predate background updates and pass through unchanged.
+ * @param {any[]} records - scanned records in display order.
+ * @param {string} [fallbackSessionId] - caller session when records do not
+ *   already carry `sessionId` (the cross-session scan adds it).
+ * @returns {any[]} one record per id, at the position of its first occurrence.
+ */
+function coalesceRecords(records, fallbackSessionId) {
+  const latest = new Map()
+  for (const record of records) {
+    if (typeof record.id !== 'string') continue
+    const key = `${record.sessionId ?? fallbackSessionId ?? ''}\u0000${record.id}`
+    const prior = latest.get(key)
+    if (prior === undefined || isLaterRecord(record, prior)) latest.set(key, record)
+  }
+  const seen = new Set()
+  const result = []
+  for (const record of records) {
+    if (typeof record.id !== 'string') {
+      result.push(record)
+      continue
+    }
+    const key = `${record.sessionId ?? fallbackSessionId ?? ''}\u0000${record.id}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    result.push(latest.get(key))
+  }
+  return result
+}
+
+/**
  * Truncate one line of text.
  * @param {string} text - source text.
  * @param {number} max - maximum characters.
@@ -136,13 +189,17 @@ function renderRecord(record, options) {
  * index, which is why an unbounded conversation costs nothing here.
  * @param {any} record - stored record.
  * @param {string} sessionId - unsanitized session id.
- * @returns {string} the pointer line.
+ * @param {{ read: boolean, search: boolean }} [readers] - whether the optional
+ *   session-search tools are mounted in this composition.
+ * @returns {string | undefined} the pointer line, or undefined when no reader
+ *   tool exists to follow it.
  */
-function pointerLine(record, sessionId) {
+function pointerLine(record, sessionId, readers) {
   const id = JSON.stringify(record.sessionId ?? sessionId)
-  if (typeof record.q === 'number') {
+  if (typeof record.q === 'number' && readers?.read !== false) {
     return `conversation: session_event_read {"session_id":${id},"seq":${record.q},"before":20,"after":20}`
   }
+  if (readers?.search === false) return undefined
   return `conversation: session_event_search {"session_id":${id},"time_from":"${new Date(record.s).toISOString()}",`
     + `"time_to":"${new Date(record.e).toISOString()}"}`
 }
@@ -239,7 +296,7 @@ function scan(runtime, request, options) {
 function renderList(runtime, request, page) {
   const { config, sessionId, cwd } = runtime
   const all = request.scope === 'all'
-  const records = page.records.slice(0, request.limit)
+  const records = coalesceRecords(page.records, sessionId).slice(0, request.limit)
   if (records.length === 0) {
     return [
       all ? 'No recorded shell commands in any session.' : 'No recorded shell commands for this session yet.',
@@ -260,7 +317,8 @@ function renderList(runtime, request, page) {
   if (records.some(record => Array.isArray(record.files) && record.files.length > 0)) {
     footer.push('→ lists the paths the command was observed to write: what a Python program reported through its own file API, plus what appeared in the session directory while the command ran.')
   }
-  footer.push(pointerLine(records[0], sessionId))
+  const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
+  if (pointer !== undefined) footer.push(pointer)
   return assemble(header, blocks, footer, !page.complete, page.partial)
 }
 
@@ -290,12 +348,14 @@ async function search(runtime, request, bounds) {
       'The search matches command text only; try a shorter fragment or scope "all".',
     ].join('\n')
   }
-  const blocks = page.records.map(record => renderRecord(record, {
+  const records = coalesceRecords(page.records, sessionId)
+  const blocks = records.map(record => renderRecord(record, {
     cwd,
     ...all ? { sessionTag: String(record.sessionId ?? sessionId).slice(0, 8) } : {},
   }))
-  const header = [`${page.records.length} command(s) matching ${JSON.stringify(request.query)} (newest first)`]
-  return assemble(header, blocks, [pointerLine(page.records[0], sessionId)], !page.complete, page.partial)
+  const header = [`${records.length} command(s) matching ${JSON.stringify(request.query)} (newest first)`]
+  const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
+  return assemble(header, blocks, pointer === undefined ? [] : [pointer], !page.complete, page.partial)
 }
 
 /**
@@ -339,16 +399,25 @@ async function fileLookup(runtime, request, bounds) {
   const all = request.scope === 'all'
   const target = request.path
   const name = basename(target)
-  const keys = [JSON.stringify(target), ...coverKeys(target, cwd)]
-  const matchesPath = (file, exact) => file === exact || (file.endsWith('/') && exact.startsWith(file))
+  const keys = [
+    JSON.stringify(target),
+    JSON.stringify(target.endsWith('/') ? target : `${target}/`),
+    ...coverKeys(target, cwd),
+  ]
+  const matchesPath = (file, exact) => {
+    const exactDirectory = exact.endsWith('/') ? exact : `${exact}/`
+    return file === exact || file === exactDirectory
+      || (file.endsWith('/') && exact.startsWith(file))
+  }
 
   const exact = await scan(runtime, request, {
     ...bounds,
     order: 'newest',
     prefilter: line => keys.some(key => line.includes(key)),
-    accept: record => record.files.some(file => matchesPath(file, target)),
+    accept: record => Array.isArray(record.files)
+      && record.files.some(file => matchesPath(file, target)),
   })
-  let matches = exact.records
+  let matches = coalesceRecords(exact.records, sessionId)
   let basis = 'exact path'
   let page = exact
   if (matches.length === 0 && exact.complete) {
@@ -356,9 +425,10 @@ async function fileLookup(runtime, request, bounds) {
       ...bounds,
       order: 'newest',
       prefilter: line => line.includes(name),
-      accept: record => record.files.some(file => basename(file) === name),
+      accept: record => Array.isArray(record.files)
+        && record.files.some(file => basename(file) === name),
     })
-    matches = page.records
+    matches = coalesceRecords(page.records, sessionId)
     basis = 'file name only'
   }
   if (matches.length === 0) {
@@ -382,7 +452,8 @@ async function fileLookup(runtime, request, bounds) {
     `${displayPath(target, cwd)} — written by ${count} ${count === '1' ? 'command' : 'commands'} (newest first)`
       + `${basis === 'exact path' ? '' : ' (matched by file name)'}`,
   ]
-  return assemble(header, blocks, [pointerLine(records[0], sessionId)], !page.complete, page.partial)
+  const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
+  return assemble(header, blocks, pointer === undefined ? [] : [pointer], !page.complete, page.partial)
 }
 
 /**
@@ -416,9 +487,10 @@ async function stats(runtime, request) {
       maxBytes: config.queryMaxBytes,
       maxMs: config.scanMaxMs,
     })
-    const newest = page.records[0]
-    const oldest = page.records[page.records.length - 1]
-    lines.push(`this session: ${page.records.length}${page.complete ? '' : '+'} command(s) · ${formatBytes(summary.bytes)}`
+    const records = coalesceRecords(page.records, sessionId)
+    const newest = records[0]
+    const oldest = records[records.length - 1]
+    lines.push(`this session: ${records.length}${page.complete ? '' : '+'} command(s) · ${formatBytes(summary.bytes)}`
       + ` over ${summary.files} day(s)`)
     if (newest !== undefined && oldest !== undefined) {
       lines.push(`  from ${formatTimestamp(oldest.s)} to ${formatTimestamp(newest.s)}`)

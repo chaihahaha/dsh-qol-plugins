@@ -18,11 +18,13 @@ any wrapping, so it cannot re-enter a hooked function.
 """
 
 import builtins
+import importlib.util
 import io
 import json
 import os
 import os.path
 import sys
+import threading
 
 _TRACE = os.environ.get("DSH_TRACE_FILE")
 
@@ -37,15 +39,17 @@ _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 _fd = None
 _emitted = set()
-_inside = False
+#: Reentrancy guard for the reporting path, per thread so concurrent writes in
+#: different threads are not silently dropped while another thread reports.
+_local = threading.local()
 
 
 def _restore_shadowed():
     """Run a `sitecustomize` this module shadows, so a user copy still applies."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.realpath(__file__))
     target = None
     for entry in list(sys.path):
-        directory = os.path.abspath(entry or os.curdir)
+        directory = os.path.realpath(entry or os.curdir)
         if directory == here:
             continue
         candidate = os.path.join(directory, "sitecustomize.py")
@@ -56,10 +60,24 @@ def _restore_shadowed():
         return
     saved = sys.modules.pop("sitecustomize", None)
     try:
-        __import__("sitecustomize")
+        # Loading the file directly, instead of importing the name again, avoids
+        # finding this module a second time while the hook directory is still
+        # first on sys.path. A plain `__import__("sitecustomize")` would recurse
+        # until the recursion limit and leave one trace descriptor open per
+        # level.
+        spec = importlib.util.spec_from_file_location("sitecustomize", target)
+        if spec is None or spec.loader is None:
+            if saved is not None:
+                sys.modules["sitecustomize"] = saved
+            return
+        module = importlib.util.module_from_spec(spec)
+        sys.modules["sitecustomize"] = module
+        spec.loader.exec_module(module)
     except Exception:
         if saved is not None:
             sys.modules["sitecustomize"] = saved
+        else:
+            sys.modules.pop("sitecustomize", None)
 
 
 def _as_path(value):
@@ -76,10 +94,9 @@ def _as_path(value):
 
 def _emit(path):
     """Append one absolute path to the trace file, ignoring every failure."""
-    global _inside
-    if _inside or _fd is None or len(_emitted) >= _MAX_PATHS:
+    if getattr(_local, "inside", False) or _fd is None or len(_emitted) >= _MAX_PATHS:
         return
-    _inside = True
+    _local.inside = True
     try:
         absolute = os.path.abspath(path)
         if absolute in _emitted:
@@ -90,7 +107,7 @@ def _emit(path):
     except Exception:
         pass
     finally:
-        _inside = False
+        _local.inside = False
 
 
 def _install(module, name, report):

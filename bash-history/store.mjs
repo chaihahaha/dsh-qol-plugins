@@ -317,7 +317,46 @@ export function createStore({ root }) {
   }
 
   /**
-   * List session directories, most recently written first.
+   * Newest activity timestamp for one session directory.
+   *
+   * A session directory's own mtime changes when a day directory is created,
+   * not when a record is appended to an existing log. The day command files are
+   * therefore the reliable activity signal; the header is the fallback for a
+   * session that has no day log yet. All day files are checked because a
+   * background update is filed under the day the command started, which may not
+   * be the newest day.
+   * @param {string} dir - absolute session directory.
+   * @returns {Promise<number>} epoch milliseconds, or 0 when nothing is readable.
+   */
+  async function sessionActivity(dir) {
+    let latest = 0
+    try {
+      latest = (await stat(join(dir, HEADER_FILE))).mtimeMs
+    } catch {
+      // A directory without a readable header still has its day logs.
+    }
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      return latest
+    }
+    const days = entries
+      .filter(entry => entry.isDirectory() && DAY_NAME.test(entry.name))
+      .map(entry => entry.name)
+    for (const day of days) {
+      try {
+        const info = await stat(join(dir, day, DAY_FILE))
+        if (info.mtimeMs > latest) latest = info.mtimeMs
+      } catch {
+        // A day directory without a log holds nothing to read.
+      }
+    }
+    return latest
+  }
+
+  /**
+   * List session directories, most recently active first.
    * @param {{ limit: number }} options - maximum directories to return.
    * @returns {Promise<string[]>} session directory names.
    */
@@ -334,13 +373,14 @@ export function createStore({ root }) {
       if (!entry.isDirectory()) continue
       const dir = join(root, entry.name)
       try {
-        const info = await stat(dir)
-        directories.push({ name: entry.name, mtimeMs: info.mtimeMs })
+        await stat(dir)
+        directories.push({ name: entry.name, activityMs: await sessionActivity(dir) })
       } catch {
         // A directory removed during the scan is simply absent.
       }
     }
-    directories.sort((left, right) => right.mtimeMs - left.mtimeMs)
+    directories.sort((left, right) => right.activityMs - left.activityMs
+      || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
     return directories.slice(0, options.limit).map(entry => entry.name)
   }
 
