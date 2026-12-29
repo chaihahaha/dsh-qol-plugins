@@ -70,27 +70,64 @@ export function formatBytes(bytes) {
  * @returns {string} the display path.
  */
 function displayPath(path, cwd) {
-  if (path === cwd) return '.'
-  if (path.startsWith(`${cwd}${sep}`)) return path.slice(cwd.length + 1)
-  return path
+  if (typeof cwd !== 'string' || cwd === '') return path
+  const root = cwd.length > 1 && cwd.endsWith(sep) ? cwd.slice(0, -1) : cwd
+  if (path === root) return '.'
+  const prefix = root === sep ? sep : `${root}${sep}`
+  if (!path.startsWith(prefix)) return path
+  const relative = path.slice(prefix.length)
+  return relative === '' ? '.' : relative
 }
 
 /**
  * Whether one representation of a record is newer than another.
  *
  * A background call starts with a base record and appends a final update when
- * its job settles. The update has the same start time and id; its end time is
- * the settlement time. A `u: 1` update wins a tie so an immediately settled job
- * still replaces its base.
+ * its job settles. The update has the same id and carries the final outcome,
+ * while a base record's end time is only when the tool returned; for an
+ * auto-adopted tmux pane the pane can even exit before that base is captured,
+ * so `u: 1` wins regardless of end time. Among updates or bases, the later end
+ * time wins.
  * @param {any} left - candidate record.
  * @param {any} right - record to compare against.
  * @returns {boolean} whether `left` should replace `right`.
  */
 function isLaterRecord(left, right) {
+  const leftUpdate = left.u === 1
+  const rightUpdate = right.u === 1
+  if (leftUpdate !== rightUpdate) return leftUpdate
   const leftEnd = typeof left.e === 'number' ? left.e : 0
   const rightEnd = typeof right.e === 'number' ? right.e : 0
-  if (leftEnd !== rightEnd) return leftEnd > rightEnd
-  return left.u === 1 && right.u !== 1
+  return leftEnd > rightEnd
+}
+
+/**
+ * Union the file attributions of every representation of one logical command.
+ *
+ * A tmux pane adopted from a shell call writes a base record for the shell call
+ * and a later update when the pane exits; the base carries what the shell call
+ * itself wrote and the update carries what appeared while the pane ran. The
+ * newest representation supplies metadata and its files come first; a directory
+ * entry is dropped when any file inside it is present.
+ * @param {any} latest - newest representation.
+ * @param {any[]} representations - every representation, including `latest`.
+ * @returns {string[] | undefined} the merged files, or undefined when none.
+ */
+function mergeFiles(latest, representations) {
+  const files = []
+  const add = list => {
+    if (!Array.isArray(list)) return
+    for (const file of list) {
+      if (typeof file === 'string' && !files.includes(file)) files.push(file)
+    }
+  }
+  add(latest.files)
+  for (const record of representations) {
+    if (record !== latest) add(record.files)
+  }
+  if (files.length === 0) return undefined
+  return files.filter((file, index) => !file.endsWith('/')
+    || !files.some((other, otherIndex) => otherIndex !== index && other.startsWith(file)))
 }
 
 /**
@@ -107,9 +144,17 @@ function isLaterRecord(left, right) {
  */
 function coalesceRecords(records, fallbackSessionId) {
   const latest = new Map()
+  const grouped = new Map()
+  const keyOf = record => `${record.sessionId ?? fallbackSessionId ?? ''}\u0000${record.id}`
   for (const record of records) {
     if (typeof record.id !== 'string') continue
-    const key = `${record.sessionId ?? fallbackSessionId ?? ''}\u0000${record.id}`
+    const key = keyOf(record)
+    let group = grouped.get(key)
+    if (group === undefined) {
+      group = []
+      grouped.set(key, group)
+    }
+    group.push(record)
     const prior = latest.get(key)
     if (prior === undefined || isLaterRecord(record, prior)) latest.set(key, record)
   }
@@ -120,10 +165,24 @@ function coalesceRecords(records, fallbackSessionId) {
       result.push(record)
       continue
     }
-    const key = `${record.sessionId ?? fallbackSessionId ?? ''}\u0000${record.id}`
+    const key = keyOf(record)
     if (seen.has(key)) continue
     seen.add(key)
-    result.push(latest.get(key))
+    const chosen = latest.get(key)
+    const group = grouped.get(key)
+    if (group.length <= 1) {
+      result.push(chosen)
+      continue
+    }
+    const merged = mergeFiles(chosen, group)
+    if (merged === undefined) {
+      result.push(chosen)
+      continue
+    }
+    const unchanged = Array.isArray(chosen.files)
+      && chosen.files.length === merged.length
+      && chosen.files.every((file, index) => file === merged[index])
+    result.push(unchanged ? chosen : { ...chosen, files: merged })
   }
   return result
 }
@@ -261,13 +320,12 @@ export async function runHistoryQuery(runtime, request) {
   const bounds = {
     since: request.since,
     until: request.until,
-    maxMatches: request.limit,
     maxBytes: runtime.config.scanMaxBytes,
     maxMs: runtime.config.scanMaxMs,
   }
   if (request.action === 'list') {
-    const page = await scan(runtime, request, { ...bounds, order: 'newest' })
-    return renderList(runtime, request, page)
+    const found = await scanCoalesced(runtime, request, { ...bounds, order: 'newest' }, request.limit)
+    return renderList(runtime, request, found)
   }
   if (request.action === 'search') return await search(runtime, request, bounds)
   return await fileLookup(runtime, request, bounds)
@@ -287,16 +345,57 @@ function scan(runtime, request, options) {
 }
 
 /**
+ * Scan until a requested number of coalesced records is reached.
+ *
+ * A background command leaves a base line and a final update line with one id.
+ * Asking storage for raw `limit` matches can therefore return fewer commands
+ * than requested, and an exact boundary cannot tell whether an omitted line
+ * belongs to the same command. The raw match budget is doubled until enough
+ * distinct commands are visible or the scan is genuinely exhausted or bounded
+ * by its byte/time budget.
+ * @param {any} runtime - query dependencies.
+ * @param {{ scope: 'session' | 'all', limit: number }} request - validated request.
+ * @param {object} options - scan bounds and filters (without `maxMatches`).
+ * @param {number} limit - most coalesced records to return.
+ * @returns {Promise<{page: any, records: any[], more: boolean, coalescedCount: number}>}
+ *   the final page, the coalesced records to show, and whether more exist.
+ */
+async function scanCoalesced(runtime, request, options, limit) {
+  const cap = Math.max(limit, runtime.config.queryMaxRecords ?? limit)
+  let maxMatches = Math.max(1, limit)
+  let page
+  let records = []
+  while (true) {
+    page = await scan(runtime, request, { ...options, maxMatches })
+    records = coalesceRecords(page.records, runtime.sessionId)
+    const canGrow = !page.complete
+      && page.records.length >= maxMatches
+      && maxMatches < cap
+    if (canGrow && records.length <= limit) {
+      maxMatches = Math.min(cap, maxMatches * 2)
+      continue
+    }
+    break
+  }
+  return {
+    page,
+    records: records.slice(0, limit),
+    more: records.length > limit || !page.complete,
+    coalescedCount: records.length,
+  }
+}
+
+/**
  * Render the recent-command listing.
  * @param {any} runtime - query dependencies.
  * @param {any} request - validated request.
- * @param {{records: any[], complete: boolean}} page - scanned records.
+ * @param {{page: any, records: any[], more: boolean}} found - coalesced scan result.
  * @returns {string} the model-facing answer.
  */
-function renderList(runtime, request, page) {
+function renderList(runtime, request, found) {
   const { config, sessionId, cwd } = runtime
   const all = request.scope === 'all'
-  const records = coalesceRecords(page.records, sessionId).slice(0, request.limit)
+  const { page, records, more } = found
   if (records.length === 0) {
     return [
       all ? 'No recorded shell commands in any session.' : 'No recorded shell commands for this session yet.',
@@ -319,7 +418,7 @@ function renderList(runtime, request, page) {
   }
   const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
   if (pointer !== undefined) footer.push(pointer)
-  return assemble(header, blocks, footer, !page.complete, page.partial)
+  return assemble(header, blocks, footer, more, page.partial)
 }
 
 /**
@@ -333,13 +432,14 @@ async function search(runtime, request, bounds) {
   const { sessionId, cwd } = runtime
   const all = request.scope === 'all'
   const needle = (request.query ?? '').toLowerCase()
-  const page = await scan(runtime, request, {
+  const found = await scanCoalesced(runtime, request, {
     ...bounds,
     order: 'newest',
     prefilter: /["\\\u0000-\u001f]/.test(needle) ? undefined : line => line.toLowerCase().includes(needle),
     accept: record => record.cmd.toLowerCase().includes(needle),
-  })
-  if (page.records.length === 0) {
+  }, request.limit)
+  const { page, records, more } = found
+  if (records.length === 0) {
     return [
       `No recorded command ${all ? 'in any session' : 'in this session'} contains ${JSON.stringify(request.query)}.`,
       page.complete
@@ -348,14 +448,13 @@ async function search(runtime, request, bounds) {
       'The search matches command text only; try a shorter fragment or scope "all".',
     ].join('\n')
   }
-  const records = coalesceRecords(page.records, sessionId)
   const blocks = records.map(record => renderRecord(record, {
     cwd,
     ...all ? { sessionTag: String(record.sessionId ?? sessionId).slice(0, 8) } : {},
   }))
   const header = [`${records.length} command(s) matching ${JSON.stringify(request.query)} (newest first)`]
   const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
-  return assemble(header, blocks, pointer === undefined ? [] : [pointer], !page.complete, page.partial)
+  return assemble(header, blocks, pointer === undefined ? [] : [pointer], more, page.partial)
 }
 
 /**
@@ -373,12 +472,33 @@ async function search(runtime, request, bounds) {
  */
 function coverKeys(target, cwd) {
   const keys = []
+  const root = cwd.length > 1 && cwd.endsWith('/') ? cwd.slice(0, -1) : cwd
   let current = dirname(target)
-  while (current !== cwd && current !== dirname(current)) {
+  while (current !== root && current !== dirname(current)) {
     keys.push(JSON.stringify(`${current}/`))
     current = dirname(current)
   }
   return keys
+}
+
+/**
+ * Classify how one recorded path answers a query path.
+ *
+ * An exact file or directory match is strong evidence the command wrote the
+ * queried path. A recorded directory above the queried path is weak: it only
+ * says the command wrote something inside that directory, so it is shown only
+ * when no stronger match exists.
+ * @param {string} file - recorded file or directory (directories end in `/`).
+ * @param {string} target - absolute query path.
+ * @returns {'strong' | 'weak' | undefined} the match strength.
+ */
+function classifyPathMatch(file, target) {
+  if (typeof file !== 'string') return undefined
+  const exactDirectory = target.endsWith('/') ? target : `${target}/`
+  if (file === target || file === exactDirectory) return 'strong'
+  if (target.endsWith('/') && `${file}/` === target) return 'strong'
+  if (file.endsWith('/') && exactDirectory.startsWith(file)) return 'weak'
+  return undefined
 }
 
 /**
@@ -387,8 +507,9 @@ function coverKeys(target, cwd) {
  * Every write is kept, so a file produced once and rewritten after a code
  * change reports both the command that created it and the one that overwrote
  * it. The newest write comes first because it explains the file's current
- * content. A name-only pass runs only when the exact pass covered the whole
- * history and found nothing.
+ * content. A strong exact match is preferred over a record that only names a
+ * covering directory; a name-only pass runs only when the exact pass covered
+ * the whole history and found nothing.
  * @param {any} runtime - query dependencies.
  * @param {any} request - validated request.
  * @param {object} bounds - scan bounds.
@@ -404,34 +525,42 @@ async function fileLookup(runtime, request, bounds) {
     JSON.stringify(target.endsWith('/') ? target : `${target}/`),
     ...coverKeys(target, cwd),
   ]
-  const matchesPath = (file, exact) => {
-    const exactDirectory = exact.endsWith('/') ? exact : `${exact}/`
-    return file === exact || file === exactDirectory
-      || (file.endsWith('/') && exact.startsWith(file))
-  }
-
-  const exact = await scan(runtime, request, {
+  const prefilterExact = line => keys.some(key => line.includes(key))
+  const strong = await scanCoalesced(runtime, request, {
     ...bounds,
     order: 'newest',
-    prefilter: line => keys.some(key => line.includes(key)),
+    prefilter: prefilterExact,
     accept: record => Array.isArray(record.files)
-      && record.files.some(file => matchesPath(file, target)),
-  })
-  let matches = coalesceRecords(exact.records, sessionId)
+      && record.files.some(file => classifyPathMatch(file, target) === 'strong'),
+  }, request.limit)
+  let result = strong
   let basis = 'exact path'
-  let page = exact
-  if (matches.length === 0 && exact.complete) {
-    page = await scan(runtime, request, {
+  if (strong.records.length === 0 && strong.page.complete) {
+    const weak = await scanCoalesced(runtime, request, {
       ...bounds,
       order: 'newest',
-      prefilter: line => line.includes(name),
+      prefilter: prefilterExact,
       accept: record => Array.isArray(record.files)
-        && record.files.some(file => basename(file) === name),
-    })
-    matches = coalesceRecords(page.records, sessionId)
-    basis = 'file name only'
+        && record.files.some(file => classifyPathMatch(file, target) === 'weak'),
+    }, request.limit)
+    if (weak.records.length > 0) {
+      result = weak
+    } else if (weak.page.complete) {
+      const encodedName = JSON.stringify(name).slice(1, -1)
+      result = await scanCoalesced(runtime, request, {
+        ...bounds,
+        order: 'newest',
+        prefilter: line => line.includes(encodedName),
+        accept: record => Array.isArray(record.files)
+          && record.files.some(file => basename(file) === name),
+      }, request.limit)
+      basis = 'file name only'
+    } else {
+      result = weak
+    }
   }
-  if (matches.length === 0) {
+  const { page, records, more } = result
+  if (records.length === 0) {
     return [
       `No recorded command ${all ? 'in any session' : 'in this session'} wrote ${JSON.stringify(displayPath(target, cwd))}.`,
       page.complete
@@ -442,18 +571,17 @@ async function fileLookup(runtime, request, bounds) {
       'For those, search the conversation itself: session_event_search with time_from/time_to around when the file appeared.',
     ].join('\n')
   }
-  const records = matches.slice(0, request.limit)
   const blocks = records.map(record => renderRecord(record, {
     cwd,
     ...all ? { sessionTag: String(record.sessionId ?? sessionId).slice(0, 8) } : {},
   }))
-  const count = `${matches.length}${matches.length >= request.limit ? '+' : ''}`
+  const count = `${records.length}${more ? '+' : ''}`
   const header = [
-    `${displayPath(target, cwd)} — written by ${count} ${count === '1' ? 'command' : 'commands'} (newest first)`
+    `${displayPath(target, cwd)} — written by ${count} ${records.length === 1 && !more ? 'command' : 'commands'} (newest first)`
       + `${basis === 'exact path' ? '' : ' (matched by file name)'}`,
   ]
   const pointer = pointerLine(records[0], sessionId, runtime.sessionReaders)
-  return assemble(header, blocks, pointer === undefined ? [] : [pointer], !page.complete, page.partial)
+  return assemble(header, blocks, pointer === undefined ? [] : [pointer], more, page.partial)
 }
 
 /**
@@ -469,25 +597,35 @@ async function stats(runtime, request) {
     'nothing is deleted automatically; remove a day directory to reclaim space',
   ]
   if (request.scope === 'all') {
-    const names = await store.listSessionIds({ limit: config.queryMaxSessions })
+    let names
+    let complete
+    if (typeof store.listSessions === 'function') {
+      const listing = await store.listSessions({ limit: config.queryMaxSessions })
+      names = listing.names
+      complete = listing.complete
+    } else {
+      names = await store.listSessionIds({ limit: config.queryMaxSessions })
+      complete = names.length < config.queryMaxSessions
+    }
     let totalBytes = 0
-    lines.push(`sessions ${names.length}${names.length >= config.queryMaxSessions ? '+' : ''}`)
-    for (const name of names.slice(0, MAX_STATS_SESSIONS)) {
+    lines.push(`sessions ${names.length}${complete ? '' : '+'}`)
+    for (const [index, name] of names.entries()) {
       const summary = await store.sessionStats(name)
       totalBytes += summary.bytes
-      lines.push(`  [${name.slice(0, 8)}] ${formatBytes(summary.bytes)} · newest ${formatTimestamp(summary.newest)}`)
+      if (index < MAX_STATS_SESSIONS) {
+        lines.push(`  [${name.slice(0, 8)}] ${formatBytes(summary.bytes)} · newest ${formatTimestamp(summary.newest)}`)
+      }
     }
     if (names.length > MAX_STATS_SESSIONS) lines.push(`  … ${names.length - MAX_STATS_SESSIONS} more session(s)`)
     lines.push(`total ${formatBytes(totalBytes)}`)
   } else {
     const summary = await store.sessionStats(sessionId)
-    const page = await store.scanSession(sessionId, {
+    const found = await scanCoalesced(runtime, { scope: 'session' }, {
       order: 'newest',
-      maxMatches: config.queryMaxRecords,
       maxBytes: config.queryMaxBytes,
       maxMs: config.scanMaxMs,
-    })
-    const records = coalesceRecords(page.records, sessionId)
+    }, config.queryMaxRecords)
+    const { page, records } = found
     const newest = records[0]
     const oldest = records[records.length - 1]
     lines.push(`this session: ${records.length}${page.complete ? '' : '+'} command(s) · ${formatBytes(summary.bytes)}`

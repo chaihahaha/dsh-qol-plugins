@@ -41,7 +41,9 @@ A `tmux_jobs` tool with five actions:
 
 A job started with `start` runs through a wrapper that enables
 `remain-on-exit`, tees the command's output to `logs/<job-id>.log`, and writes
-its exit code to `runners/<job-id>.status`.
+its exit code to `runners/<job-id>.status`. When the `bash-history` plugin is
+loaded, the wrapper also clears any inherited `DSH_TRACE_FILE` and exports the
+per-job Python trace environment before running the command.
 
 Completion notice example:
 
@@ -125,13 +127,54 @@ A failed `pipe-pane` is retried on later watcher passes up to
 `pipeRetryLimit`; if it still never attaches, the final pane capture becomes
 the authoritative output and replaces the early seed in the durable log.
 
+## File attribution with bash-history
+
+`tmux-jobs` optionally uses the `bashHistory` service provided by a loaded
+`bash-history` plugin. Nothing is required for ordinary job tracking: without
+that service, jobs start, finish, and deliver notices exactly as described
+above, and history errors are always contained so they cannot break tracking or
+notice delivery.
+
+When the service is present, file writes made by a job are attributed to the
+model-facing history:
+
+- **Explicit `tmux_jobs start`.** Before the runner is written, the plugin asks
+  `bash-history` to precreate a trace file and return the runner environment
+  (`DSH_TRACE_FILE` plus the Python hook's `PYTHONPATH`). The trace path is
+  persisted as `historyTracePath` on the job record. The runner clears any stale
+  inherited `DSH_TRACE_FILE`, exports that environment, and the history base
+  record is written once the pane exists (`markTmuxJobStarted`). Python processes
+  started in the pane report exact file API writes into the trace even long
+  after the tool returned; the directory watcher covers shell redirects and C
+  extensions. On finish the history plugin writes a coalesced `u: 1` update with
+  the files and exit status (`null` when killed), then deletes the trace. If the
+  runner write, record persist, or tmux session creation fails, the history
+  track is aborted and the trace removed with no history record.
+- **Automatically adopted panes.** An adopted pane cannot change the environment
+  of its already-running process, so the plugin asks `bash-history` to watch its
+  working directory only (`trace: false`). The adopted job persists the original
+  shell call's id, tool name, and start time (`historyId`, `historyToolName`,
+  `historyStartedAt`) and sends them to history. Its final update reuses the
+  shell call's `id`, so `bash_history` coalesces the shell base record and the
+  tmux final update into one command: the shell call's initial files and the
+  later job files are unioned and the update wins even if its end time is
+  earlier.
+- **Restarts.** Running jobs reload from `jobs/<job-id>.json` and call history's
+  `beginTmuxJob` again with the persisted `historyTracePath` and `resume: true`,
+  preserving any content already written before the restart. A starting job
+  recovered through its pane or status file resumes the same way. If the
+  recorder returns a different trace path, it is written back to the job record
+  before tracking continues. When `bash-history` unloads, it suspends tmux
+  tracks without writing premature finish updates and keeps their trace files
+  for the next load to resume.
+
 ## Surviving a Harness restart
 
 State lives under `$DSH_HOME/tmux_jobs`:
 
 ```text
 tmux_jobs/
-  jobs/<job-id>.json       # owner, tmux identity, outcome, notice state
+  jobs/<job-id>.json       # owner, tmux identity, outcome, notice state, optional history trace path
   logs/<job-id>.log        # raw pane output
   commands/<job-id>.sh     # command of an explicit tmux_jobs start
   runners/<job-id>.sh      # wrapper script
@@ -213,6 +256,10 @@ Every field is optional and validated at load; an invalid value fails loudly.
   before the post-command snapshot (or before the plugin sets
   `remain-on-exit`) has no tracked record. Explicit `tmux_jobs start` wrappers
   set `remain-on-exit` before the command runs, so they do not have this race.
+- **Auto-adopted panes are watched, not Python-hooked.** Their environment is
+  fixed before the plugin sees them, so Python writes are only attributed when
+  the `bash-history` directory watcher observes them. Explicit `tmux_jobs start`
+  jobs receive both the Python hook environment and the watcher.
 - **Capturing changes the user's tmux windows.** Adopted windows get
   `remain-on-exit on`, and the plugin closes the dead pane after capturing its
   final output. A pane that already had its own `pipe-pane` keeps that pipe;

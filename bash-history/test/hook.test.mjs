@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -25,14 +26,18 @@ after(async () => {
 /**
  * Run one Python program with the hook on `PYTHONPATH`.
  * @param {string} code - program text.
- * @param {{ cwd?: string, trace?: string, args?: string[], pythonPath?: string }} [options] -
- *   working directory, trace file, interpreter flags, and PYTHONPATH.
+ * @param {{ cwd?: string, trace?: string, createTrace?: boolean, args?: string[], pythonPath?: string }} [options] -
+ *   working directory, trace file, whether to pre-create it, interpreter flags, and PYTHONPATH.
  * @returns {Promise<{ status: number | null, stderr: string, stdout: string }>} the outcome.
  */
 function runPython(code, options = {}) {
   const env = { ...process.env, PYTHONPATH: options.pythonPath ?? HOOK_DIRECTORY }
-  if (options.trace !== undefined) env.DSH_TRACE_FILE = options.trace
-  else Reflect.deleteProperty(env, 'DSH_TRACE_FILE')
+  if (options.trace !== undefined) {
+    env.DSH_TRACE_FILE = options.trace
+    if (options.createTrace !== false) writeFileSync(options.trace, '')
+  } else {
+    Reflect.deleteProperty(env, 'DSH_TRACE_FILE')
+  }
   return new Promise((resolveRun, rejectRun) => {
     const child = spawnSync(PYTHON, [...options.args ?? [], '-c', code], {
       cwd: options.cwd,
@@ -163,7 +168,57 @@ test('a program started with -S bypasses the hook', { skip: SKIP }, async () => 
   const trace = join(workspace, 'nos.jsonl')
   const { status } = await runPython('open("out.txt", "w").write("x")', { cwd: project, trace, args: ['-S'] })
   assert.equal(status, 0)
-  await assert.rejects(readFile(trace, 'utf8'), /ENOENT/, '-S skips site, so no hook runs')
+  assert.deepEqual(await tracePaths(trace), [], '-S skips site, so no paths are reported')
+})
+
+test('does not recreate a trace file that was removed', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'missing-')))
+  const trace = join(workspace, 'missing.jsonl')
+  const { status, stderr } = await runPython('open("out.txt", "w").write("x")', {
+    cwd: project,
+    trace,
+    createTrace: false,
+  })
+  assert.equal(status, 0, stderr)
+  assert.equal(await readFile(join(project, 'out.txt'), 'utf8'), 'x')
+  await assert.rejects(readFile(trace, 'utf8'), /ENOENT/, 'an absent trace path installs nothing')
+})
+
+test('reports keyword, bytes-PathLike, and dir_fd writes', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'args-')))
+  const trace = join(workspace, 'args.jsonl')
+  const code = [
+    'import os, shutil',
+    'class BytesPath:',
+    '    def __fspath__(self): return b"bytes.txt"',
+    'with open(file="kw.txt", mode="w") as handle:',
+    '    handle.write("x")',
+    'with open(BytesPath(), "w") as handle:',
+    '    handle.write("x")',
+    'os.makedirs(name="kwdir")',
+    'os.mkdir("basedir")',
+    'dirfd = os.open("basedir", os.O_RDONLY)',
+    'os.mkdir("sub", dir_fd=dirfd)',
+    'fd = os.open("sub/viadir.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=dirfd)',
+    'os.close(fd)',
+    'os.close(dirfd)',
+    'open("source.txt", "w").write("x")',
+    'shutil.copyfile(src="source.txt", dst="copied.txt")',
+  ].join('\n')
+  const { status, stderr } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0, stderr)
+  const paths = await tracePaths(trace)
+  for (const expected of [
+    join(project, 'kw.txt'),
+    join(project, 'bytes.txt'),
+    join(project, 'kwdir'),
+    join(project, 'basedir'),
+    join(project, 'basedir', 'sub'),
+    join(project, 'basedir', 'sub', 'viadir.txt'),
+    join(project, 'copied.txt'),
+  ]) {
+    assert.ok(paths.includes(expected), `expected ${expected} in ${JSON.stringify(paths)}`)
+  }
 })
 
 test('chains to another sitecustomize without recursing or leaking descriptors', { skip: SKIP || (process.platform === 'win32' ? 'POSIX /dev/fd required' : false) }, async () => {

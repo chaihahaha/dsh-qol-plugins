@@ -19,7 +19,7 @@
  * @module bash-history/recorder
  */
 
-import { mkdirSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, rmSync } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,6 +35,24 @@ const MAX_TRACKED_STARTS = 4096
 
 /** Directory holding the Python hook, added to `PYTHONPATH` while loaded. */
 const HOOK_DIRECTORY = fileURLToPath(new URL('./hook/', import.meta.url))
+
+/**
+ * Pre-create a trace file so the Python hook can open it with `O_APPEND` alone.
+ *
+ * The hook deliberately does not pass `O_CREAT`: a long-lived child that
+ * inherited a stale `DSH_TRACE_FILE` must never recreate an orphan after the
+ * parent removed it. Every command therefore gets an existing, empty file
+ * before it starts. Resuming a tmux job appends to the file it already had.
+ * @param {string} path - absolute trace file path.
+ * @param {{ truncate?: boolean }} [options] - truncate an existing file when
+ *   starting a fresh call; default keeps existing content.
+ * @returns {void}
+ */
+function prepareTraceFile(path, options = {}) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const fd = openSync(path, options.truncate === true ? 'w' : 'a', 0o600)
+  closeSync(fd)
+}
 
 /**
  * Wait one macrotask so the drain loop cannot starve timers or I/O callbacks.
@@ -68,6 +86,10 @@ function sleep(ms) {
  *   onResult: (exec: any, result: any) => void,
  *   shutdown: (timeoutMs: number) => Promise<void>,
  *   tracePathFor: (sessionId: string, callId: string) => string,
+ *   beginTmuxJob: (info: object) => { env?: Record<string, string>, tracePath?: string },
+ *   markTmuxJobStarted: (jobId: string) => void,
+ *   endTmuxJob: (jobId: string, outcome?: object) => void,
+ *   abortTmuxJob: (jobId: string) => void,
  *   metrics: () => { queued: number, dropped: number, failures: number },
  * }} the recorder.
  */
@@ -79,6 +101,8 @@ export function createRecorder({ ctx, config, store }) {
   const watchers = new Map()
   /** Job id to the base record, watcher, and trace still being observed. */
   const jobTracks = new Map()
+  /** tmux job id to its record, watcher, trace, and runner environment. */
+  const tmuxTracks = new Map()
   /** Records waiting for a background write. */
   const pending = []
   /** The optional job registry used to learn when a background command ends. */
@@ -129,6 +153,47 @@ export function createRecorder({ ctx, config, store }) {
     if (exit !== null) fields.x = Number(exit[1])
     else if (job.status === 'killed' || /^(?:signal:|killed)/.test(detail)) fields.x = null
     return fields
+  }
+
+  /**
+   * Environment values that make a child Python process report into one trace.
+   * @param {string} tracePath - absolute trace file path.
+   * @returns {{ PYTHONPATH: string, DSH_TRACE_FILE: string }} environment values.
+   */
+  function pythonEnvironment(tracePath) {
+    const current = process.env.PYTHONPATH
+    const entries = typeof current === 'string' && current !== '' ? current.split(delimiter) : []
+    const pythonPath = entries.includes(HOOK_DIRECTORY)
+      ? current
+      : current === undefined || current === ''
+        ? HOOK_DIRECTORY
+        : `${HOOK_DIRECTORY}${delimiter}${current}`
+    return { PYTHONPATH: pythonPath, DSH_TRACE_FILE: tracePath }
+  }
+
+  /**
+   * Start a bounded directory watcher for one working directory.
+   * @param {string} cwd - absolute working directory.
+   * @returns {{ watcher: any, baseline: Map<string, { mtimeMs: number, ctimeMs: number }> } | undefined}
+   *   the watcher wrapper, or undefined when watching is disabled or impossible.
+   */
+  function openWatcher(cwd) {
+    if (!config.watch) return undefined
+    try {
+      const watcher = startWatcher({
+        roots: [cwd],
+        depth: config.watchDepth,
+        maxDirs: config.watchMaxDirs,
+        skipDirs: config.watchSkipDirs,
+        graceMs: config.watchGraceMs,
+        onError: error => report(error),
+      })
+      if (watcher === undefined) return undefined
+      return { watcher, baseline: watcher.baseline }
+    } catch (error) {
+      report(error)
+      return undefined
+    }
   }
 
   /**
@@ -265,6 +330,125 @@ export function createRecorder({ ctx, config, store }) {
   }
 
   /**
+   * Begin observing one tmux pane job for file attribution.
+   *
+   * An explicit `tmux_jobs start` calls this before building the runner so the
+   * runner receives `PYTHONPATH` and `DSH_TRACE_FILE`; an auto-adopted pane
+   * cannot change its environment, so it passes `trace: false` and relies on
+   * the directory watcher. `markTmuxJobStarted` writes the base record once the
+   * pane exists; `endTmuxJob` appends the final update with `u: 1`.
+   * @param {{
+   *   jobId: string, sessionId: string, callId?: string, toolName?: string,
+   *   command: string, cwd?: string, startedAt?: number, ownerSeq?: number,
+   *   trace?: boolean, tracePath?: string, resume?: boolean, writeBase?: boolean,
+   * }} info - job attribution.
+   * @returns {{ env?: Record<string, string>, tracePath?: string }} environment
+   *   values the runner must export and the trace path persisted for resume.
+   */
+  function beginTmuxJob(info) {
+    if (info === null || typeof info !== 'object') return {}
+    const jobId = typeof info.jobId === 'string' && info.jobId !== '' ? info.jobId : undefined
+    const sessionId = typeof info.sessionId === 'string' && info.sessionId !== '' ? info.sessionId : undefined
+    const command = typeof info.command === 'string' ? info.command : undefined
+    if (jobId === undefined || sessionId === undefined || command === undefined) return {}
+    const existing = tmuxTracks.get(jobId)
+    if (existing !== undefined) return { env: existing.env ?? {}, tracePath: existing.trace }
+    const startedAt = typeof info.startedAt === 'number' && Number.isFinite(info.startedAt)
+      ? info.startedAt
+      : Date.now()
+    const rawCwd = typeof info.cwd === 'string' && info.cwd !== '' ? info.cwd : process.cwd()
+    const cwd = isAbsolute(rawCwd) ? rawCwd : resolve(rawCwd)
+    const record = {
+      v: 1,
+      t: typeof info.toolName === 'string' && info.toolName !== '' ? info.toolName : 'tmux_jobs',
+      s: startedAt,
+      e: startedAt,
+      cwd,
+      cmd: command,
+      id: typeof info.callId === 'string' && info.callId !== '' ? info.callId : jobId,
+      bg: 1,
+      job: jobId,
+    }
+    if (typeof info.ownerSeq === 'number') record.q = info.ownerSeq
+    let trace
+    let env = {}
+    if (info.trace !== false && config.pythonHook) {
+      const candidate = typeof info.tracePath === 'string' && info.tracePath !== ''
+        ? info.tracePath
+        : tracePathFor(sessionId, `tmux-${jobId}`)
+      try {
+        prepareTraceFile(candidate, { truncate: info.resume !== true })
+        trace = candidate
+        env = pythonEnvironment(candidate)
+      } catch (error) {
+        report(error)
+      }
+    }
+    const watch = openWatcher(cwd)
+    tmuxTracks.set(jobId, { jobId, sessionId, record, watch, trace, env, baseWritten: false })
+    if (info.writeBase === true) markTmuxJobStarted(jobId)
+    return { env, tracePath: trace }
+  }
+
+  /**
+   * Write the base history record for a tmux job that has actually started.
+   * @param {string} jobId - job identity.
+   * @returns {void}
+   */
+  function markTmuxJobStarted(jobId) {
+    const track = tmuxTracks.get(jobId)
+    if (track === undefined || track.baseWritten) return
+    track.baseWritten = true
+    enqueue(track.sessionId, { ...track.record }, track.watch, track.trace, {
+      keepTrace: track.trace !== undefined,
+      snapshotWatch: true,
+    })
+  }
+
+  /**
+   * Stop observing one tmux job and append its final update record.
+   * @param {string} jobId - job identity.
+   * @param {{ endedAt?: number, exitCode?: number | null }} [outcome] - final outcome.
+   * @returns {void}
+   */
+  function endTmuxJob(jobId, outcome = {}) {
+    const track = tmuxTracks.get(jobId)
+    if (track === undefined) return
+    tmuxTracks.delete(jobId)
+    const baseEnd = typeof track.record.e === 'number' ? track.record.e : 0
+    const endedAt = typeof outcome.endedAt === 'number' && Number.isFinite(outcome.endedAt)
+      ? outcome.endedAt
+      : Date.now()
+    const update = {
+      ...track.record,
+      u: 1,
+      e: Math.max(baseEnd, endedAt),
+    }
+    if (outcome.exitCode === null) update.x = null
+    else if (typeof outcome.exitCode === 'number' && Number.isFinite(outcome.exitCode)) update.x = outcome.exitCode
+    enqueue(track.sessionId, update, track.watch, track.trace)
+  }
+
+  /**
+   * Forget a tmux job that never started, without writing a history record.
+   * @param {string} jobId - job identity.
+   * @returns {void}
+   */
+  function abortTmuxJob(jobId) {
+    const track = tmuxTracks.get(jobId)
+    if (track === undefined) return
+    tmuxTracks.delete(jobId)
+    if (track.watch !== undefined) void track.watch.watcher.stop()
+    if (track.trace !== undefined) {
+      try {
+        rmSync(track.trace, { force: true })
+      } catch {
+        // A trace file that cannot be removed is harmless.
+      }
+    }
+  }
+
+  /**
    * Make the Python hook reachable and give each command its own trace file.
    *
    * `PYTHONPATH` is inherited by every child the harness spawns, so prepending
@@ -301,7 +485,7 @@ export function createRecorder({ ctx, config, store }) {
         if (sessionId === undefined) return {}
         const path = tracePathFor(sessionId, execution.callId)
         try {
-          mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+          prepareTraceFile(path)
         } catch (error) {
           report(error)
           return {}
@@ -325,15 +509,8 @@ export function createRecorder({ ctx, config, store }) {
     if (!config.watch) return
     try {
       const cwd = workingDirectory(exec, exec.arguments, undefined)
-      const watcher = startWatcher({
-        roots: [cwd],
-        depth: config.watchDepth,
-        maxDirs: config.watchMaxDirs,
-        skipDirs: config.watchSkipDirs,
-        graceMs: config.watchGraceMs,
-        onError: error => report(error),
-      })
-      if (watcher !== undefined) watchers.set(exec.callId, { watcher, baseline: watcher.baseline })
+      const watch = openWatcher(cwd)
+      if (watch !== undefined) watchers.set(exec.callId, watch)
     } catch (error) {
       report(error)
     }
@@ -376,6 +553,7 @@ export function createRecorder({ ctx, config, store }) {
     // event takes; parallel results in one batch share it and the reader
     // recovers the exact turn from the surrounding window.
     if (typeof session?.seq === 'number') record.q = session.seq
+    if (typeof exec.callId === 'string' && exec.callId !== '') record.id = exec.callId
     if (value !== null && typeof value === 'object') {
       if (typeof value.exitCode === 'number' || value.exitCode === null) record.x = value.exitCode
       if (value.timedOut === true) record.to = 1
@@ -396,7 +574,6 @@ export function createRecorder({ ctx, config, store }) {
       // A background command keeps writing after the tool returns. Record what
       // it has written so far, keep the watcher and trace open, and append the
       // final update when the job settles.
-      record.id = exec.callId
       jobTracks.set(jobId, { jobId, sessionId, record, watch, trace })
       enqueue(sessionId, record, watch, trace, { keepTrace: true, snapshotWatch: true })
       try {
@@ -415,7 +592,7 @@ export function createRecorder({ ctx, config, store }) {
    * Append one record to the write queue, dropping the oldest under backpressure.
    * @param {string} sessionId - durable session id.
    * @param {object} record - the record to persist.
-   * @param {{ watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, number> } | undefined} watch
+   * @param {{ watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, { mtimeMs: number, ctimeMs: number }> } | undefined} watch
    *   the watcher and its baseline while the command executed.
    * @param {string | undefined} trace - the trace file the Python hook wrote.
    * @param {{ keepTrace?: boolean, snapshotWatch?: boolean }} [options] - for a
@@ -478,8 +655,8 @@ export function createRecorder({ ctx, config, store }) {
    * directory is one entry: the hook reports what `getcwd` returns while the
    * watcher reports the session's spelling.
    * @param {string[]} paths - absolute paths a hook or watcher reported.
-   * @param {Map<string, number> | undefined} baseline - entry times before the
-   *   command ran. Omitted for the hook, whose report is exact.
+   * @param {Map<string, { mtimeMs: number, ctimeMs: number }> | undefined} baseline -
+   *   entry times before the command ran. Omitted for the hook, whose report is exact.
    * @returns {Promise<string[]>} the usable paths, directories with a trailing `/`.
    */
   async function confirmFiles(paths, baseline) {
@@ -503,7 +680,7 @@ export function createRecorder({ ctx, config, store }) {
       // `FSEvents` replays events buffered before the watch, so an entry whose
       // time did not advance was written by something else.
       const before = baseline?.get(path)
-      if (before !== undefined && !(info.mtimeMs > before)) continue
+      if (before !== undefined && !(info.mtimeMs > before.mtimeMs || info.ctimeMs > before.ctimeMs)) continue
       if (info.isDirectory()) files.push(`${canonical}/`)
       else if (info.isFile()) files.push(canonical)
     }
@@ -526,7 +703,7 @@ export function createRecorder({ ctx, config, store }) {
    * The hook's report comes first because it names the exact file a Python
    * write targeted, including one assembled at run time. The watcher then adds
    * anything written outside Python's file API.
-   * @param {{ watch?: { watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, number> },
+   * @param {{ watch?: { watcher: { stop: () => Promise<string[]>, read: () => string[] }, baseline: Map<string, { mtimeMs: number, ctimeMs: number }> },
    *   trace?: string, keepTrace?: boolean, snapshotWatch?: boolean }} item - queued record.
    * @returns {Promise<string[]>} the paths to store.
    */
@@ -593,6 +770,13 @@ export function createRecorder({ ctx, config, store }) {
       }
       finalizeJob(track.jobId, view)
     }
+    // Running tmux panes outlive this plugin instance. Keep their trace files
+    // so the next instance can resume appending and read writes made while the
+    // Harness was gone; stopping the watcher releases its handles.
+    for (const track of [...tmuxTracks.values()]) {
+      tmuxTracks.delete(track.jobId)
+      if (track.watch !== undefined) void track.watch.watcher.stop()
+    }
     closed = true
     for (const watch of watchers.values()) void watch.watcher.stop()
     watchers.clear()
@@ -633,6 +817,10 @@ export function createRecorder({ ctx, config, store }) {
     shutdown,
     attachJobs,
     tracePathFor,
+    beginTmuxJob,
+    markTmuxJobStarted,
+    endTmuxJob,
+    abortTmuxJob,
     metrics() {
       return { queued: pending.length, dropped, failures }
     },

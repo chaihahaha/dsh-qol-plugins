@@ -173,3 +173,89 @@ test('orders sessions by newest log activity, not the session directory mtime', 
   const names = await store.listSessionIds({ limit: 10 })
   assert.equal(names[0], sessionDirectoryName(old))
 })
+
+test('an exact maxMatches cap is complete for both scan orders', async () => {
+  const root = join(workspace, 'exact-matches')
+  const store = createStore({ root })
+  const sessionId = 'exact-session'
+  await store.appendSession(sessionId, [
+    record(0, '/work', ['/work/0.log']),
+    record(1, '/work', ['/work/1.log']),
+    record(2, '/work', ['/work/2.log']),
+  ])
+  const bounds = { maxBytes: 1 << 20, maxMs: 5000 }
+  for (const order of ['newest', 'oldest']) {
+    const exact = await store.scanSession(sessionId, { ...bounds, order, maxMatches: 3 })
+    assert.equal(exact.records.length, 3, `${order} exact length`)
+    assert.equal(exact.complete, true, `${order} exact cap is complete`)
+    const short = await store.scanSession(sessionId, { ...bounds, order, maxMatches: 2 })
+    assert.equal(short.records.length, 2, `${order} short length`)
+    assert.equal(short.complete, false, `${order} omitted match is incomplete`)
+  }
+})
+
+test('probing an older day distinguishes an exact cap from omitted matches', async () => {
+  const root = join(workspace, 'exact-days')
+  const store = createStore({ root })
+  const sessionId = 'day-cap-session'
+  const dayOne = new Date(2026, 10, 1, 12).getTime()
+  const dayTwo = new Date(2026, 10, 2, 12).getTime()
+  await store.appendSession(sessionId, [
+    { v: 1, t: 'bash', s: dayOne, e: dayOne + 1, cwd: '/work', cmd: 'one' },
+    { v: 1, t: 'bash', s: dayOne + 1000, e: dayOne + 1001, cwd: '/work', cmd: 'two' },
+    { v: 1, t: 'bash', s: dayTwo, e: dayTwo + 1, cwd: '/work', cmd: 'three' },
+  ])
+  const bounds = { maxBytes: 1 << 20, maxMs: 5000, order: 'newest' }
+  const exact = await store.scanSession(sessionId, { ...bounds, maxMatches: 3 })
+  assert.equal(exact.records.length, 3)
+  assert.equal(exact.complete, true)
+  const overflowing = await store.scanSession(sessionId, { ...bounds, maxMatches: 2 })
+  assert.equal(overflowing.records.length, 2)
+  assert.equal(overflowing.complete, false)
+  const filtered = await store.scanSession(sessionId, {
+    ...bounds,
+    maxMatches: 1,
+    accept: entry => entry.s >= dayTwo,
+  })
+  assert.equal(filtered.records.length, 1)
+  assert.equal(filtered.complete, true, 'older day has no accepted matches')
+})
+
+test('listSessions reports completeness at the exact limit', async () => {
+  const root = join(workspace, 'list-exact')
+  const store = createStore({ root })
+  await store.appendSession('list-a', [record(0, '/work')])
+  await store.appendSession('list-b', [record(1, '/work')])
+  const exact = await store.listSessions({ limit: 2 })
+  assert.equal(exact.names.length, 2)
+  assert.equal(exact.complete, true)
+  const limited = await store.listSessions({ limit: 1 })
+  assert.equal(limited.names.length, 1)
+  assert.equal(limited.complete, false)
+  const missing = await createStore({ root: join(workspace, 'does-not-exist') }).listSessions({ limit: 2 })
+  assert.deepEqual(missing, { names: [], complete: true })
+})
+
+test('scanAllSessions is complete when the cap equals every match', async () => {
+  const root = join(workspace, 'all-exact')
+  const store = createStore({ root })
+  await store.appendSession('scan-a', [record(0, '/work', ['/work/0.log'])])
+  await store.appendSession('scan-b', [record(1, '/work', ['/work/1.log'])])
+  const bounds = { maxBytes: 1 << 20, maxMs: 5000, maxSessions: 10 }
+  const exact = await store.scanAllSessions({ ...bounds, maxMatches: 2 })
+  assert.equal(exact.records.length, 2)
+  assert.equal(exact.complete, true)
+  const short = await store.scanAllSessions({ ...bounds, maxMatches: 1 })
+  assert.equal(short.records.length, 1)
+  assert.equal(short.complete, false)
+  const limited = await store.scanAllSessions({ ...bounds, maxSessions: 1, maxMatches: 2 })
+  assert.equal(limited.records.length, 1)
+  assert.equal(limited.complete, false, 'an omitted session makes the scan incomplete')
+
+  const singleRoot = join(workspace, 'all-single')
+  const single = createStore({ root: singleRoot })
+  await single.appendSession('only', [record(0, '/work')])
+  const one = await single.scanAllSessions({ ...bounds, maxMatches: 1 })
+  assert.equal(one.records.length, 1)
+  assert.equal(one.complete, true)
+})

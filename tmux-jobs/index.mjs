@@ -92,6 +92,8 @@ export function apply(ctx, config = {}) {
         const cwd = result?.value?.cwd ?? header.cwd
         await tracker.adoptShellCall({
           ownerSessionId: sessionId,
+          callId: typeof exec.callId === 'string' && exec.callId !== '' ? exec.callId : undefined,
+          toolName: typeof exec.name === 'string' ? exec.name : undefined,
           ownerOrigin: typeof header.origin === 'string' ? header.origin : undefined,
           fallbackSessionId: header.origin === 'subagent' && typeof header.parentSession === 'string'
             ? header.parentSession

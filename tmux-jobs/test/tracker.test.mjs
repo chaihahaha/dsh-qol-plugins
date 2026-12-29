@@ -51,7 +51,52 @@ function createDelivery() {
   }
 }
 
-async function setup(t, overrides = {}) {
+function createHistory(handler = {}) {
+  const events = []
+  return {
+    events,
+    service: {
+      async beginTmuxJob(info) {
+        events.push({ name: 'begin', info: JSON.parse(JSON.stringify(info)) })
+        return typeof handler.begin === 'function' ? handler.begin(info) : {}
+      },
+      async markTmuxJobStarted(jobId) {
+        events.push({ name: 'mark', jobId })
+        if (typeof handler.mark === 'function') return handler.mark(jobId)
+        return undefined
+      },
+      async endTmuxJob(jobId, outcome) {
+        events.push({
+          name: 'end',
+          jobId,
+          outcome: outcome === undefined ? undefined : JSON.parse(JSON.stringify(outcome)),
+        })
+        if (typeof handler.end === 'function') return handler.end(jobId, outcome)
+        return undefined
+      },
+      async abortTmuxJob(jobId) {
+        events.push({ name: 'abort', jobId })
+        if (typeof handler.abort === 'function') return handler.abort(jobId)
+        return undefined
+      },
+    },
+  }
+}
+
+function createHistoryContext(history, warnings = []) {
+  return {
+    warnings,
+    logger: {
+      warn(message) { warnings.push(String(message)) },
+      info() {},
+    },
+    get(name) {
+      return name === 'bashHistory' ? history : undefined
+    },
+  }
+}
+
+async function setup(t, overrides = {}, options = {}) {
   const bin = resolveConfig({}).tmuxPath
   if (!await tmuxAvailable(bin)) {
     t.skip('tmux is not installed')
@@ -74,10 +119,8 @@ async function setup(t, overrides = {}) {
   const store = createStore({ root })
   const tmux = createTmux({ bin, socket, env })
   const delivery = createDelivery()
-  const ctx = {
-    logger: { warn() {}, info() {} },
-    get() { return undefined },
-  }
+  const warnings = []
+  const ctx = createHistoryContext(options.history, warnings)
   const tracker = createTracker({ ctx, config, store, tmux, delivery })
   await tracker.start()
   t.after(async () => {
@@ -85,7 +128,7 @@ async function setup(t, overrides = {}) {
     await run(bin, ['-L', socket, 'kill-server'], { env }).catch(() => undefined)
     await rm(root, { recursive: true, force: true })
   })
-  return { bin, socket, env, root, config, store, tmux, delivery, ctx, tracker }
+  return { bin, socket, env, root, config, store, tmux, delivery, ctx, tracker, warnings }
 }
 
 test('a started job records its exit code, output, and notice', async t => {
@@ -473,4 +516,354 @@ test('an existing user pipe is preserved and final output still reaches the plug
   assert.match(finished.result.outputTail, /user-pipe-output/)
   assert.match(await readFile(userLog, 'utf8'), /user-pipe-output/)
   assert.match((await store.readLogTail(finished.id, 4096)).text, /user-pipe-output/)
+})
+
+test('explicit start calls history in order, exports its trace environment, and records the exit update', async t => {
+  const history = createHistory({
+    begin: () => ({
+      tracePath: '/tmp/trace-one.jsonl',
+      env: {
+        DSH_TRACE_FILE: '/tmp/trace-one.jsonl',
+        PYTHONPATH: '/hooks',
+        'BAD-KEY': 'ignored',
+        NUM: 5,
+      },
+    }),
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, store, delivery, root } = setupState
+  const record = await tracker.startJob({
+    ownerSessionId: 'S1',
+    ownerSeq: 7,
+    command: `printf 'trace=%s hook=%s\\n' "$DSH_TRACE_FILE" "$PYTHONPATH"; sleep 0.2`,
+    cwd: root,
+  })
+  assert.equal(record.historyTracePath, '/tmp/trace-one.jsonl')
+  assert.deepEqual(history.events.map(event => event.name), ['begin', 'mark'])
+  const begin = history.events[0].info
+  assert.equal(begin.jobId, record.id)
+  assert.equal(begin.sessionId, 'S1')
+  assert.equal(begin.toolName, 'tmux_jobs')
+  assert.equal(begin.ownerSeq, 7)
+  assert.equal(begin.command, record.command)
+  assert.equal(begin.cwd, root)
+  assert.equal(begin.trace, true)
+  assert.equal(begin.writeBase, false)
+  assert.equal(typeof begin.startedAt, 'number')
+  assert.equal(history.events[1].jobId, record.id)
+  const runner = await readFile(store.paths(record.id).runner, 'utf8')
+  const unsetAt = runner.indexOf('unset DSH_TRACE_FILE')
+  const traceAt = runner.indexOf("export DSH_TRACE_FILE='/tmp/trace-one.jsonl'")
+  assert.ok(unsetAt >= 0, runner)
+  assert.ok(traceAt > unsetAt, runner)
+  assert.match(runner, /export PYTHONPATH='\/hooks'/)
+  assert.doesNotMatch(runner, /BAD-KEY/)
+  assert.doesNotMatch(runner, /NUM=/)
+  const persisted = JSON.parse(await readFile(store.paths(record.id).record, 'utf8'))
+  assert.equal(persisted.historyTracePath, '/tmp/trace-one.jsonl')
+
+  await waitFor(() => {
+    const current = tracker.findJob('S1', record.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = tracker.findJob('S1', record.id)
+  assert.equal(finished.finish.exitCode, 0)
+  assert.match(finished.result.outputTail, /trace=\/tmp\/trace-one\.jsonl hook=\/hooks/)
+  const end = history.events.find(event => event.name === 'end')
+  assert.ok(end, 'history received the finish update')
+  assert.equal(end.jobId, record.id)
+  assert.deepEqual(end.outcome, { endedAt: finished.finishedAt, exitCode: 0 })
+  assert.deepEqual(history.events.map(event => event.name), ['begin', 'mark', 'end'])
+  assert.equal(delivery.attempts.filter(id => id === record.id).length, 1)
+})
+
+test('killing a tracked job sends a null exit code to history', async t => {
+  const history = createHistory({
+    begin: () => ({ tracePath: '/tmp/killed-trace.jsonl', env: {} }),
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, root } = setupState
+  const record = await tracker.startJob({
+    ownerSessionId: 'S1',
+    command: 'sleep 5',
+    cwd: root,
+  })
+  assert.equal(await tracker.killJob(record), true)
+  const end = history.events.find(event => event.name === 'end')
+  assert.ok(end, 'history received the kill update')
+  assert.equal(end.jobId, record.id)
+  assert.deepEqual(Object.keys(end.outcome).sort(), ['endedAt', 'exitCode'])
+  assert.equal(end.outcome.exitCode, null)
+  assert.equal(typeof end.outcome.endedAt, 'number')
+  assert.equal(history.events.some(event => event.name === 'abort'), false)
+})
+
+test('a failed runner write aborts history tracking and rethrows the write error', async t => {
+  const history = createHistory({
+    begin: () => ({ tracePath: '/tmp/abort-write.jsonl', env: { DSH_TRACE_FILE: '/tmp/abort-write.jsonl' } }),
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, store, root } = setupState
+  store.writeRunner = async () => { throw new Error('simulated runner write failure') }
+  await assert.rejects(
+    tracker.startJob({ ownerSessionId: 'S1', command: 'echo never', cwd: root }),
+    /simulated runner write failure/,
+  )
+  assert.equal(history.events.length, 2)
+  assert.equal(history.events[0].name, 'begin')
+  assert.equal(history.events[1].name, 'abort')
+  assert.equal(history.events[1].jobId, history.events[0].info.jobId)
+})
+
+test('a failed tmux session creation aborts history tracking and rethrows the start error', async t => {
+  const history = createHistory({
+    begin: () => ({ tracePath: '/tmp/abort-session.jsonl', env: { DSH_TRACE_FILE: '/tmp/abort-session.jsonl' } }),
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, tmux, root } = setupState
+  tmux.newSession = async () => ({ ok: false, error: 'simulated tmux failure' })
+  await assert.rejects(
+    tracker.startJob({ ownerSessionId: 'S1', command: 'echo never', cwd: root }),
+    /simulated tmux failure/,
+  )
+  assert.equal(history.events.length, 2)
+  assert.equal(history.events[0].name, 'begin')
+  assert.equal(history.events[1].name, 'abort')
+  assert.equal(history.events[1].jobId, history.events[0].info.jobId)
+  assert.equal(tracker.listJobs('S1', 10).length, 0)
+})
+
+test('a failed record persist aborts history tracking and removes the failed job', async t => {
+  const history = createHistory({
+    begin: () => ({ tracePath: '/tmp/abort-persist.jsonl', env: { DSH_TRACE_FILE: '/tmp/abort-persist.jsonl' } }),
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, store, root } = setupState
+  store.put = async () => { throw new Error('simulated persist failure') }
+  await assert.rejects(
+    tracker.startJob({ ownerSessionId: 'S1', command: 'echo never', cwd: root }),
+    /simulated persist failure/,
+  )
+  assert.equal(history.events.length, 2)
+  assert.equal(history.events[0].name, 'begin')
+  assert.equal(history.events[1].name, 'abort')
+  assert.equal(history.events[1].jobId, history.events[0].info.jobId)
+})
+
+test('auto-adopted jobs forward shell attribution to history without tracing', async t => {
+  const history = createHistory({ begin: () => ({}) })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, tmux, root } = setupState
+  const before = await tmux.listPanes()
+  const created = await tmux.newSession({
+    name: 'adopted-history-session',
+    cwd: root,
+    shellCommand: 'sleep 0.4; echo adopted-history-output',
+  })
+  assert.equal(created.ok, true)
+  const after = await tmux.listPanes()
+  const startedAt = Date.now()
+  await tracker.adoptShellCall({
+    ownerSessionId: 'S2',
+    callId: 'call-adopt-history',
+    toolName: 'bash',
+    ownerSeq: 9,
+    command: "tmux new-session -d -s adopted-history-session 'sleep 0.4; echo adopted-history-output'",
+    description: 'adopted with history attribution',
+    cwd: root,
+    startedAt,
+  }, before, after)
+  const adopted = tracker.listJobs('S2', 10)[0]
+  assert.ok(adopted)
+  const begin = history.events.find(event => event.name === 'begin')
+  assert.ok(begin, 'history begin was called for the adopted job')
+  assert.equal(begin.info.jobId, adopted.id)
+  assert.equal(begin.info.sessionId, 'S2')
+  assert.equal(begin.info.callId, 'call-adopt-history')
+  assert.equal(begin.info.toolName, 'bash')
+  assert.equal(begin.info.ownerSeq, 9)
+  assert.equal(begin.info.cwd, root)
+  assert.equal(begin.info.startedAt, startedAt)
+  assert.equal(begin.info.trace, false)
+  assert.equal(begin.info.writeBase, false)
+  const persisted = JSON.parse(await readFile(setupState.store.paths(adopted.id).record, 'utf8'))
+  assert.equal(persisted.historyId, 'call-adopt-history')
+  assert.equal(persisted.historyToolName, 'bash')
+  assert.equal(persisted.historyStartedAt, startedAt)
+  await waitFor(() => {
+    const current = tracker.findJob('S2', adopted.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const end = history.events.find(event => event.name === 'end')
+  assert.ok(end)
+  assert.equal(end.jobId, adopted.id)
+  assert.equal(end.outcome.exitCode, 0)
+  assert.equal(history.events.some(event => event.name === 'mark'), false)
+})
+
+test('errors thrown by the history service never break job tracking', async t => {
+  const history = createHistory({
+    begin: () => { throw new Error('begin exploded') },
+    mark: () => { throw new Error('mark exploded') },
+    end: () => { throw new Error('end exploded') },
+    abort: () => { throw new Error('abort exploded') },
+  })
+  const setupState = await setup(t, {}, { history: history.service })
+  if (setupState === undefined) return
+  const { tracker, tmux, root, warnings } = setupState
+  const record = await tracker.startJob({
+    ownerSessionId: 'S1',
+    command: 'echo tracking-survives; sleep 0.1',
+    cwd: root,
+  })
+  await waitFor(() => {
+    const current = tracker.findJob('S1', record.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = tracker.findJob('S1', record.id)
+  assert.equal(finished.finish.exitCode, 0)
+  assert.match(finished.result.outputTail, /tracking-survives/)
+  tmux.newSession = async () => ({ ok: false, error: 'tmux creation broke' })
+  await assert.rejects(
+    tracker.startJob({ ownerSessionId: 'S1', command: 'echo never', cwd: root }),
+    /tmux creation broke/,
+  )
+  assert.equal(warnings.some(message => message.includes('bash-history beginTmuxJob failed: begin exploded')), true)
+  assert.equal(warnings.some(message => message.includes('bash-history markTmuxJobStarted failed: mark exploded')), true)
+  assert.equal(warnings.some(message => message.includes('bash-history endTmuxJob failed: end exploded')), true)
+  assert.equal(warnings.some(message => message.includes('bash-history abortTmuxJob failed: abort exploded')), true)
+})
+
+test('restarting resumes history for running jobs with the persisted trace path', async t => {
+  const persistedTrace = '/tmp/resume-persisted-trace.jsonl'
+  const firstHistory = createHistory({
+    begin: () => ({ tracePath: persistedTrace, env: { DSH_TRACE_FILE: persistedTrace } }),
+  })
+  const setupState = await setup(t, {}, { history: firstHistory.service })
+  if (setupState === undefined) return
+  const { root, config, store, tmux, delivery, tracker: first } = setupState
+  const record = await first.startJob({
+    ownerSessionId: 'S1',
+    command: 'sleep 1.2; echo resumed-history-running',
+    cwd: root,
+  })
+  await first.dispose()
+  const secondHistory = createHistory({
+    begin: () => ({ tracePath: persistedTrace, env: {} }),
+  })
+  const ctx2 = createHistoryContext(secondHistory.service)
+  const second = createTracker({ ctx: ctx2, config, store, tmux, delivery })
+  t.after(async () => { await second.dispose() })
+  await second.start()
+  const begin = secondHistory.events.find(event => event.name === 'begin')
+  assert.ok(begin, 'resume called history begin')
+  assert.equal(begin.info.jobId, record.id)
+  assert.equal(begin.info.sessionId, 'S1')
+  assert.equal(begin.info.toolName, 'tmux_jobs')
+  assert.equal(begin.info.callId, undefined)
+  assert.equal(begin.info.command, record.command)
+  assert.equal(begin.info.cwd, root)
+  assert.equal(begin.info.startedAt, record.startedAt)
+  assert.equal(begin.info.trace, true)
+  assert.equal(begin.info.tracePath, persistedTrace)
+  assert.equal(begin.info.resume, true)
+  assert.equal(begin.info.writeBase, false)
+  await waitFor(() => {
+    const current = second.findJob('S1', record.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = second.findJob('S1', record.id)
+  assert.equal(finished.finish.exitCode, 0)
+  assert.match(finished.result.outputTail, /resumed-history-running/)
+  const end = secondHistory.events.find(event => event.name === 'end')
+  assert.ok(end)
+  assert.equal(end.jobId, record.id)
+  assert.equal(end.outcome.exitCode, 0)
+})
+
+test('resume persists a trace path returned for a job that had none', async t => {
+  const firstHistory = createHistory({ begin: () => ({}) })
+  const setupState = await setup(t, {}, { history: firstHistory.service })
+  if (setupState === undefined) return
+  const { root, config, store, tmux, delivery, tracker: first } = setupState
+  const record = await first.startJob({
+    ownerSessionId: 'S1',
+    command: 'sleep 1.2; echo resumed-new-trace',
+    cwd: root,
+  })
+  const initial = JSON.parse(await readFile(store.paths(record.id).record, 'utf8'))
+  assert.equal(initial.historyTracePath, undefined)
+  await first.dispose()
+  const newTrace = '/tmp/new-trace-from-resume.jsonl'
+  const secondHistory = createHistory({ begin: () => ({ tracePath: newTrace, env: {} }) })
+  const ctx2 = createHistoryContext(secondHistory.service)
+  const second = createTracker({ ctx: ctx2, config, store, tmux, delivery })
+  t.after(async () => { await second.dispose() })
+  await second.start()
+  const begin = secondHistory.events.find(event => event.name === 'begin')
+  assert.ok(begin)
+  assert.equal(begin.info.tracePath, undefined)
+  assert.equal(begin.info.resume, true)
+  assert.equal(begin.info.trace, true)
+  const persisted = JSON.parse(await readFile(store.paths(record.id).record, 'utf8'))
+  assert.equal(persisted.historyTracePath, newTrace)
+  assert.equal(second.findJob('S1', record.id)?.historyTracePath, newTrace)
+  await waitFor(() => {
+    const current = second.findJob('S1', record.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  assert.equal(second.findJob('S1', record.id).finish.exitCode, 0)
+})
+
+test('recovering a starting job resumes history with its persisted trace path', async t => {
+  const tracePath = '/tmp/recover-starting-trace.jsonl'
+  const firstHistory = createHistory({
+    begin: () => ({ tracePath, env: { DSH_TRACE_FILE: tracePath } }),
+  })
+  const setupState = await setup(t, {}, { history: firstHistory.service })
+  if (setupState === undefined) return
+  const { root, config, store, tmux, delivery, tracker: first } = setupState
+  const record = await first.startJob({
+    ownerSessionId: 'S1',
+    command: 'sleep 1.2; echo recovered-history-starting',
+    cwd: root,
+  })
+  const starting = JSON.parse(JSON.stringify(record))
+  starting.state = 'starting'
+  delete starting.preparedAt
+  starting.tmux = { sessionName: record.tmux.sessionName }
+  await store.put(starting)
+  await first.dispose()
+  const secondHistory = createHistory({ begin: () => ({ tracePath, env: {} }) })
+  const ctx2 = createHistoryContext(secondHistory.service)
+  const second = createTracker({ ctx: ctx2, config, store, tmux, delivery })
+  t.after(async () => { await second.dispose() })
+  await second.start()
+  await waitFor(() => secondHistory.events.some(event => event.name === 'begin'))
+  const begin = secondHistory.events.find(event => event.name === 'begin')
+  assert.equal(begin.info.jobId, record.id)
+  assert.equal(begin.info.sessionId, 'S1')
+  assert.equal(begin.info.tracePath, tracePath)
+  assert.equal(begin.info.resume, true)
+  assert.equal(begin.info.trace, true)
+  assert.equal(begin.info.writeBase, false)
+  const resuming = JSON.parse(await readFile(store.paths(record.id).record, 'utf8'))
+  assert.equal(resuming.state, 'running')
+  await waitFor(() => {
+    const current = second.findJob('S1', record.id)
+    return current?.state === 'finished' && current.notification?.deliveredAt !== undefined
+  })
+  const finished = second.findJob('S1', record.id)
+  assert.equal(finished.finish.exitCode, 0)
+  assert.match(finished.result.outputTail, /recovered-history-starting/)
+  const end = secondHistory.events.find(event => event.name === 'end')
+  assert.ok(end)
+  assert.equal(end.jobId, record.id)
+  assert.equal(end.outcome.exitCode, 0)
 })

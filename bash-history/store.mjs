@@ -124,6 +124,7 @@ async function forEachLine(path, visit) {
  *   appendSession: (sessionId: string, records: object[]) => Promise<void>,
  *   scanSession: (sessionId: string, options: object) => Promise<object>,
  *   scanAllSessions: (options: object) => Promise<object>,
+ *   listSessions: (options: object) => Promise<{ names: string[], complete: boolean }>,
  *   listSessionIds: (options: object) => Promise<string[]>,
  *   sessionStats: (sessionId: string) => Promise<object>,
  * }} the store.
@@ -240,12 +241,16 @@ export function createStore({ root }) {
     let complete = true
     let partial = false
     let lines = 0
+    const accepted = line => {
+      if (options.prefilter !== undefined && !options.prefilter(line)) return null
+      const record = parseRecord(line)
+      if (record === undefined) return null
+      if (options.since !== undefined && record.s < options.since) return null
+      if (options.until !== undefined && record.s > options.until) return null
+      if (options.accept !== undefined && !options.accept(record)) return null
+      return record
+    }
     for (const day of ordered) {
-      const remaining = options.maxMatches - records.length
-      if (remaining <= 0) {
-        complete = false
-        break
-      }
       if (bytes > 0 && bytes + day.size > options.maxBytes) {
         complete = false
         break
@@ -254,13 +259,64 @@ export function createStore({ root }) {
         complete = false
         break
       }
+      const remaining = options.maxMatches - records.length
       filesRead++
-      /** The last `remaining` matches of this day, in file order. */
-      const ring = []
       let budgetStop = false
-      let exhausted
       try {
-        exhausted = await forEachLine(day.path, line => {
+        if (remaining <= 0) {
+          // The window is full. Inspect older days only long enough to learn
+          // whether another match exists, so an exact cap is still complete.
+          let found = false
+          await forEachLine(day.path, line => {
+            bytes += Buffer.byteLength(line) + 1
+            if (bytes > options.maxBytes) {
+              budgetStop = true
+              return false
+            }
+            if (++lines % CLOCK_STRIDE === 0 && Date.now() - startedAt > options.maxMs) {
+              budgetStop = true
+              return false
+            }
+            if (accepted(line) === null) return true
+            found = true
+            return false
+          })
+          if (budgetStop || found) {
+            complete = false
+            break
+          }
+          continue
+        }
+        if (order === 'oldest') {
+          let overflow = false
+          const exhausted = await forEachLine(day.path, line => {
+            bytes += Buffer.byteLength(line) + 1
+            if (bytes > options.maxBytes) {
+              budgetStop = true
+              return false
+            }
+            if (++lines % CLOCK_STRIDE === 0 && Date.now() - startedAt > options.maxMs) {
+              budgetStop = true
+              return false
+            }
+            const record = accepted(line)
+            if (record === null) return true
+            if (records.length < options.maxMatches) {
+              records.push(record)
+              return true
+            }
+            overflow = true
+            return false
+          })
+          if (budgetStop || overflow || !exhausted) {
+            complete = false
+            break
+          }
+          continue
+        }
+        const ring = []
+        let overflow = false
+        const exhausted = await forEachLine(day.path, line => {
           bytes += Buffer.byteLength(line) + 1
           if (bytes > options.maxBytes) {
             budgetStop = true
@@ -270,41 +326,28 @@ export function createStore({ root }) {
             budgetStop = true
             return false
           }
-          if (options.prefilter !== undefined && !options.prefilter(line)) return true
-          const record = parseRecord(line)
-          if (record === undefined) return true
-          if (options.since !== undefined && record.s < options.since) return true
-          if (options.until !== undefined && record.s > options.until) {
-            if (order !== 'oldest') return true
-            return false
-          }
-          if (options.accept !== undefined && !options.accept(record)) return true
-          if (order === 'oldest') {
-            records.push(record)
-            return records.length < options.maxMatches
-          }
+          const record = accepted(line)
+          if (record === null) return true
+          if (ring.length >= remaining) overflow = true
           ring.push(record)
           if (ring.length > remaining) ring.shift()
           return true
         })
+        for (let index = ring.length - 1; index >= 0; index--) records.push(ring[index])
+        if (budgetStop) {
+          complete = false
+          partial = true
+          break
+        }
+        if (overflow || !exhausted) {
+          complete = false
+          break
+        }
       } catch (error) {
         if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') continue
         throw error
       }
-      if (order === 'newest') {
-        for (let index = ring.length - 1; index >= 0; index--) records.push(ring[index])
-      }
-      if (budgetStop) {
-        complete = false
-        if (order === 'newest') partial = true
-        break
-      }
-      if (!exhausted) {
-        complete = false
-        break
-      }
     }
-    if (records.length >= options.maxMatches) complete = false
     records.sort((left, right) => order === 'oldest' ? left.s - right.s : right.s - left.s)
     return {
       records,
@@ -360,12 +403,14 @@ export function createStore({ root }) {
    * @param {{ limit: number }} options - maximum directories to return.
    * @returns {Promise<string[]>} session directory names.
    */
-  async function listSessionIds(options) {
+  async function listSessions(options) {
     let entries
     try {
       entries = await readdir(root, { withFileTypes: true })
     } catch (error) {
-      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return []
+      if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') {
+        return { names: [], complete: true }
+      }
       throw error
     }
     const directories = []
@@ -381,7 +426,14 @@ export function createStore({ root }) {
     }
     directories.sort((left, right) => right.activityMs - left.activityMs
       || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
-    return directories.slice(0, options.limit).map(entry => entry.name)
+    return {
+      names: directories.slice(0, options.limit).map(entry => entry.name),
+      complete: directories.length <= options.limit,
+    }
+  }
+
+  async function listSessionIds(options) {
+    return (await listSessions(options)).names
   }
 
   /**
@@ -400,21 +452,23 @@ export function createStore({ root }) {
    *   the matching records, each tagged with its unsanitized session id.
    */
   async function scanAllSessions(options) {
-    const names = await listSessionIds({ limit: options.maxSessions })
+    const listing = await listSessions({ limit: options.maxSessions })
+    const names = listing.names
     const records = []
     const startedAt = Date.now()
     let bytes = 0
-    let complete = names.length < options.maxSessions
+    let complete = listing.complete
     let partial = false
     for (const name of names) {
+      if (records.length >= options.maxMatches && !complete) break
       const elapsed = Date.now() - startedAt
-      if (records.length >= options.maxMatches || bytes >= options.maxBytes || elapsed > options.maxMs) {
+      if (bytes >= options.maxBytes || elapsed > options.maxMs) {
         complete = false
         break
       }
       const page = await scanSession(name, {
         ...options,
-        maxMatches: options.maxMatches - records.length,
+        maxMatches: Math.max(0, options.maxMatches - records.length),
         maxBytes: options.maxBytes - bytes,
         maxMs: options.maxMs - elapsed,
       })
@@ -484,6 +538,7 @@ export function createStore({ root }) {
     appendSession,
     scanSession,
     scanAllSessions,
+    listSessions,
     listSessionIds,
     sessionStats,
   }

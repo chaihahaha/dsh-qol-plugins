@@ -164,6 +164,92 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
   }
 
   /**
+   * Optional `bashHistory` service provided by the bash-history plugin.
+   * @returns {any} the service, or undefined when that plugin is not loaded.
+   */
+  function historyService() {
+    try {
+      const service = typeof ctx.get === 'function' ? ctx.get('bashHistory') : undefined
+      return service !== null && typeof service === 'object' ? service : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
+   * Call one optional history service method, never letting it break tracking.
+   * @param {string} method - method name.
+   * @param {...any} args - method arguments.
+   * @returns {Promise<any>} the method result, or undefined.
+   */
+  async function historyCall(method, ...args) {
+    const service = historyService()
+    const call = service?.[method]
+    if (typeof call !== 'function') return undefined
+    try {
+      return await call.apply(service, args)
+    } catch (error) {
+      warnThrottled(`history:${method}`, `bash-history ${method} failed: ${errorText(error)}`)
+      return undefined
+    }
+  }
+
+  /**
+   * Resume file attribution for a job that was running before a restart.
+   *
+   * The persisted trace path keeps a running Python process's open trace file
+   * readable and appendable even though the new Harness process has a new
+   * default trace directory. A watcher starts from the current directory state.
+   * @param {object} record - persisted tmux job record.
+   * @returns {Promise<void>} completion.
+   */
+  async function resumeHistory(record) {
+    if (record === null || typeof record !== 'object') return
+    const jobId = typeof record.id === 'string' && record.id !== '' ? record.id : undefined
+    const sessionId = typeof record.ownerSessionId === 'string' && record.ownerSessionId !== ''
+      ? record.ownerSessionId
+      : undefined
+    if (jobId === undefined || sessionId === undefined) return
+    const tracePath = typeof record.historyTracePath === 'string' && record.historyTracePath !== ''
+      ? record.historyTracePath
+      : undefined
+    const historyId = typeof record.historyId === 'string' && record.historyId !== ''
+      ? record.historyId
+      : undefined
+    const begun = await historyCall('beginTmuxJob', {
+      jobId,
+      sessionId,
+      callId: historyId,
+      toolName: typeof record.historyToolName === 'string' && record.historyToolName !== ''
+        ? record.historyToolName
+        : 'tmux_jobs',
+      command: typeof record.command === 'string' ? record.command : '',
+      cwd: typeof record.cwd === 'string' && record.cwd !== '' ? record.cwd : process.cwd(),
+      startedAt: typeof record.historyStartedAt === 'number'
+        ? record.historyStartedAt
+        : typeof record.startedAt === 'number'
+          ? record.startedAt
+          : typeof record.createdAt === 'number' ? record.createdAt : Date.now(),
+      ownerSeq: typeof record.ownerSeq === 'number' ? record.ownerSeq : undefined,
+      trace: true,
+      tracePath,
+      resume: true,
+      writeBase: false,
+    })
+    if (begun !== null && typeof begun === 'object'
+      && typeof begun.tracePath === 'string' && begun.tracePath !== ''
+      && record.historyTracePath !== begun.tracePath) {
+      record.historyTracePath = begun.tracePath
+      try {
+        await store.put(record)
+      } catch (error) {
+        warnThrottled(`history-persist:${record.id}`,
+          `could not persist the history trace path for job ${record.id}: ${errorText(error)}`)
+      }
+    }
+  }
+
+  /**
    * Index one record's pane for duplicate suppression.
    * @param {object} record - job record.
    */
@@ -258,6 +344,9 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
           if (!isJobId(record.id)) continue
           records.set(record.id, record)
           indexPane(record)
+        }
+        for (const record of records.values()) {
+          if (record.state === 'running') await resumeHistory(record)
         }
       } catch (error) {
         warn(`could not initialize storage: ${errorText(error)}`)
@@ -507,6 +596,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         record.cleanupPane = true
         await persist(record)
         indexPane(record)
+        await resumeHistory(record)
         return
       }
 
@@ -524,8 +614,10 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       if (status === undefined && !graceExpired) return
       record.cleanupPane = false
       if (status !== undefined) {
+        await resumeHistory(record)
         await finishRecord(record, { kind: 'exited', exitCode: status, reason: 'recovered after a Harness restart' }, { ignoreBusy: true })
       } else if (started) {
+        await resumeHistory(record)
         await finishRecord(record, { kind: 'session-closed', reason: 'the tmux session ended before tracking attached' }, { ignoreBusy: true })
       } else {
         await finishRecord(record, { kind: 'start-failed', reason: 'the tmux session was not found after the Harness restarted' }, { ignoreBusy: true })
@@ -636,6 +728,11 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       record.notification = notification
 
       await persist(record)
+
+      const historyOutcome = { endedAt: record.finishedAt }
+      if (typeof record.finish?.exitCode === 'number') historyOutcome.exitCode = record.finish.exitCode
+      else if (record.finish?.kind === 'killed') historyOutcome.exitCode = null
+      await historyCall('endTmuxJob', record.id, historyOutcome)
 
       if (record.cleanupPane === true) {
         try {
@@ -823,6 +920,13 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       }
       const id = newJobId()
       const now = Date.now()
+      const historyId = typeof info.callId === 'string' && info.callId !== ''
+        ? info.callId
+        : undefined
+      const historyToolName = typeof info.toolName === 'string' && info.toolName !== ''
+        ? info.toolName
+        : undefined
+      const historyStartedAt = typeof info.startedAt === 'number' ? info.startedAt : undefined
       const record = {
         v: 1,
         id,
@@ -831,6 +935,9 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         ownerOrigin: info.ownerOrigin,
         fallbackSessionId: info.fallbackSessionId,
         ownerSeq: info.ownerSeq,
+        ...(historyId === undefined ? {} : { historyId }),
+        ...(historyToolName === undefined ? {} : { historyToolName }),
+        ...(historyStartedAt === undefined ? {} : { historyStartedAt }),
         command: info.command,
         description: typeof info.description === 'string' ? info.description : '',
         cwd: info.cwd,
@@ -870,6 +977,18 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
         warnThrottled(`adopt:${id}`, `could not persist adopted job ${id}: ${errorText(error)}`)
         continue
       }
+      await historyCall('beginTmuxJob', {
+        jobId: id,
+        sessionId: info.ownerSessionId,
+        callId: historyId,
+        toolName: historyToolName ?? 'bash',
+        command: info.command,
+        cwd: typeof info.cwd === 'string' && info.cwd !== '' ? info.cwd : process.cwd(),
+        startedAt: historyStartedAt ?? record.startedAt,
+        ownerSeq: typeof info.ownerSeq === 'number' ? info.ownerSeq : undefined,
+        trace: false,
+        writeBase: false,
+      })
       if (pane.dead === true) {
         void finishRecord(record, { kind: 'exited', exitCode: pane.deadStatus, pane })
       } else {
@@ -926,9 +1045,28 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     if (sessionName === undefined) sessionName = `dsh-${id}`
     const paths = store.paths(id)
     await store.writeCommand(id, command)
+    const now = Date.now()
+    const history = await historyCall('beginTmuxJob', {
+      jobId: id,
+      sessionId: owner,
+      toolName: 'tmux_jobs',
+      command,
+      cwd: request.cwd ?? process.cwd(),
+      startedAt: now,
+      ownerSeq: typeof request.ownerSeq === 'number' ? request.ownerSeq : undefined,
+      trace: true,
+      writeBase: false,
+    })
+    const historyEnv = history !== null && typeof history === 'object' && history.env !== null && typeof history.env === 'object'
+      ? Object.entries(history.env)
+        .filter(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string')
+        .map(([key, value]) => `export ${key}=${shellQuote(value)}`)
+      : []
     const runner = [
       '#!/usr/bin/env bash',
       'set -u',
+      'unset DSH_TRACE_FILE',
+      ...historyEnv,
       `printf 'started\n' > ${shellQuote(paths.started)} 2>/dev/null || true`,
       `${shellQuote(tmux.bin)} set-option -w -t "$TMUX_PANE" remain-on-exit on >/dev/null 2>&1 || true`,
       `cd ${shellQuote(request.cwd ?? process.cwd())} || exit 1`,
@@ -939,9 +1077,17 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       'exit "$status"',
       '',
     ].join('\n')
-    await store.writeRunner(id, runner)
+    try {
+      await store.writeRunner(id, runner)
+    } catch (error) {
+      await historyCall('abortTmuxJob', id)
+      throw error
+    }
 
-    const now = Date.now()
+    const historyTracePath = history !== null && typeof history === 'object'
+      && typeof history.tracePath === 'string' && history.tracePath !== ''
+      ? history.tracePath
+      : undefined
     const record = {
       v: 1,
       id,
@@ -950,6 +1096,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       ownerOrigin: request.ownerOrigin,
       fallbackSessionId: request.fallbackSessionId,
       ...(targetSessionId !== undefined && targetSessionId !== owner ? { deliverySessionId: targetSessionId } : {}),
+      ...(historyTracePath === undefined ? {} : { historyTracePath }),
       ownerSeq: request.ownerSeq,
       command,
       description: typeof request.description === 'string' ? request.description : '',
@@ -975,6 +1122,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
     try {
       await persist(record)
     } catch (error) {
+      await historyCall('abortTmuxJob', id)
       records.delete(id)
       try { await store.removeArtifacts(id) } catch { /* the persist failure is the actionable error */ }
       throw new Error(`could not persist the new job: ${errorText(error)}`)
@@ -986,6 +1134,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       shellCommand: `/bin/bash ${shellQuote(paths.runner)}`,
     })
     if (created.ok !== true) {
+      await historyCall('abortTmuxJob', id)
       records.delete(id)
       try { await store.removeArtifacts(id) } catch { /* the start failure is the actionable error */ }
       throw new Error(`could not start tmux session "${sessionName}": ${created.error}`)
@@ -1010,6 +1159,7 @@ export function createTracker({ ctx, config, store, tmux, delivery }) {
       warnThrottled(`start-persist:${id}`, `could not persist the running state for job ${id}: ${errorText(error)}`)
     }
     indexPane(record)
+    await historyCall('markTmuxJobStarted', id)
     ensureTick(0)
     return record
   }

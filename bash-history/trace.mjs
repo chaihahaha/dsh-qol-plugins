@@ -19,8 +19,9 @@ async function discard(path) {
   try {
     await rm(path, { force: true })
   } catch {
-    // A trace file that cannot be removed is retried by the next command's
-    // writer appending to it; losing it is not worth failing a record.
+    // A trace file that cannot be removed is harmless: the hook opens only an
+    // existing path and every command uses a fresh trace name, so it can never
+    // be recreated as an orphan or reused by a later command.
   }
 }
 

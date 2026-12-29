@@ -39,6 +39,7 @@ _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_TRUNC
 
 _fd = None
 _emitted = set()
+_MISSING = object()
 #: Reentrancy guard for the reporting path, per thread so concurrent writes in
 #: different threads are not silently dropped while another thread reports.
 _local = threading.local()
@@ -87,7 +88,10 @@ def _as_path(value):
             return None
         if isinstance(value, bytes):
             return value.decode("utf-8", "replace")
-        return os.fspath(value)
+        path = os.fspath(value)
+        if isinstance(path, bytes):
+            return path.decode("utf-8", "replace")
+        return path if isinstance(path, str) else None
     except Exception:
         return None
 
@@ -155,14 +159,66 @@ def _install(module, name, report):
     return wrapper
 
 
+def _argument(args, kwargs, index, *names):
+    """Read a positional or keyword argument, returning `_MISSING` when absent."""
+    if len(args) > index:
+        return args[index]
+    for name in names:
+        if name in kwargs:
+            return kwargs[name]
+    return _MISSING
+
+
+def _fd_directory(fd):
+    """Resolve an open directory descriptor to its absolute path when possible."""
+    if not isinstance(fd, int) or isinstance(fd, bool) or fd < 0:
+        return None
+    try:
+        if sys.platform == "darwin":
+            import fcntl
+            buffer = bytearray(1024)
+            result = fcntl.fcntl(fd, fcntl.F_GETPATH, buffer)
+            raw = result if isinstance(result, bytes) else bytes(buffer)
+            text = raw.split(b"\0", 1)[0].decode("utf-8", "replace")
+            if text:
+                return text
+        else:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+            if target.startswith("/"):
+                return target
+    except Exception:
+        pass
+    return None
+
+
+def _path_at(args, kwargs, index, names, dir_fd_names=()):
+    """Resolve one path argument, honoring a keyword `dir_fd` when given."""
+    value = _argument(args, kwargs, index, *names)
+    if value is _MISSING:
+        return None
+    path = _as_path(value)
+    if path is None:
+        return None
+    if not os.path.isabs(path) and dir_fd_names:
+        for name in dir_fd_names:
+            if name in kwargs:
+                dir_fd = kwargs[name]
+                if dir_fd is not None:
+                    base = _fd_directory(dir_fd)
+                    if base is not None:
+                        path = os.path.join(base, path)
+                break
+    return path
+
+
 def _open_report(args, kwargs):
     """Report the target of `open`/`io.open` when the mode can write."""
-    if not args:
-        return ()
-    path = _as_path(args[0])
+    path = _path_at(args, kwargs, 0, ("file",))
     if path is None:
         return ()
-    mode = kwargs.get("mode", args[1] if len(args) > 1 else "r")
+    mode = _argument(args, kwargs, 1, "mode")
+    if mode is _MISSING:
+        mode = "r"
     if not isinstance(mode, str) or not (_WRITE_MODE_CHARS & set(mode)):
         return ()
     return (path,)
@@ -170,30 +226,50 @@ def _open_report(args, kwargs):
 
 def _os_open_report(args, kwargs):
     """Report the target of `os.open` when the flags can create or modify."""
-    if not args:
-        return ()
-    path = _as_path(args[0])
+    path = _path_at(args, kwargs, 0, ("path",), ("dir_fd",))
     if path is None:
         return ()
-    flags = kwargs.get("flags", args[1] if len(args) > 1 else 0)
+    flags = _argument(args, kwargs, 1, "flags")
+    if flags is _MISSING:
+        flags = 0
     if not isinstance(flags, int) or not (flags & _WRITE_FLAGS):
         return ()
     return (path,)
 
 
-def _first_report(args, kwargs):
-    """Report the path named by the first argument."""
-    if not args:
-        return ()
-    path = _as_path(args[0])
+def _mkdir_report(args, kwargs):
+    """Report the directory argument of `os.mkdir`."""
+    path = _path_at(args, kwargs, 0, ("path",), ("dir_fd",))
     return () if path is None else (path,)
 
 
-def _destination_report(args, kwargs):
-    """Report the path named by the second argument, which is the one created."""
-    if len(args) < 2:
-        return ()
-    path = _as_path(args[1])
+def _makedirs_report(args, kwargs):
+    """Report the directory argument of `os.makedirs`."""
+    path = _path_at(args, kwargs, 0, ("name",))
+    return () if path is None else (path,)
+
+
+def _rename_report(args, kwargs):
+    """Report the destination argument of `os.rename`/`os.replace`."""
+    path = _path_at(args, kwargs, 1, ("dst",), ("dst_dir_fd",))
+    return () if path is None else (path,)
+
+
+def _link_report(args, kwargs):
+    """Report the destination argument of `os.link`."""
+    path = _path_at(args, kwargs, 1, ("dst",), ("dst_dir_fd",))
+    return () if path is None else (path,)
+
+
+def _symlink_report(args, kwargs):
+    """Report the link path argument of `os.symlink`."""
+    path = _path_at(args, kwargs, 1, ("dst",), ("dir_fd",))
+    return () if path is None else (path,)
+
+
+def _copy_report(args, kwargs):
+    """Report the destination argument of a `shutil` copy/move call."""
+    path = _path_at(args, kwargs, 1, ("dst",))
     return () if path is None else (path,)
 
 
@@ -203,7 +279,11 @@ def _activate():
     if not _TRACE:
         return
     try:
-        _fd = os.open(_TRACE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        # The harness pre-creates the trace file for each command. Opening
+        # without O_CREAT keeps a long-lived child (such as a tmux pane) that
+        # inherited a stale DSH_TRACE_FILE from recreating an orphan after the
+        # parent removed it.
+        _fd = os.open(_TRACE, os.O_WRONLY | os.O_APPEND)
     except Exception:
         _fd = None
         return
@@ -216,18 +296,18 @@ def _activate():
     else:
         _install(io, "open", _open_report)
     _install(os, "open", _os_open_report)
-    _install(os, "mkdir", _first_report)
-    _install(os, "makedirs", _first_report)
-    _install(os, "rename", _destination_report)
-    _install(os, "replace", _destination_report)
-    _install(os, "link", _destination_report)
-    _install(os, "symlink", _destination_report)
+    _install(os, "mkdir", _mkdir_report)
+    _install(os, "makedirs", _makedirs_report)
+    _install(os, "rename", _rename_report)
+    _install(os, "replace", _rename_report)
+    _install(os, "link", _link_report)
+    _install(os, "symlink", _symlink_report)
     try:
         import shutil
     except Exception:
         return
     for name in ("copyfile", "copy", "copy2", "move"):
-        _install(shutil, name, _destination_report)
+        _install(shutil, name, _copy_report)
 
 
 _restore_shadowed()

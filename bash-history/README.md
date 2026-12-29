@@ -21,8 +21,8 @@ bash_his/
     2026-12-04/commands.jsonl
 ```
 
-One record per completed `bash`/`pwsh` call, about 200 bytes; a background call
-adds a final update when its job settles:
+One record per completed `bash`/`pwsh` call, about 200 bytes; a background or
+tmux job call adds a final update when its job settles:
 
 ```json
 {"v":1,"t":"bash","s":1764749521000,"e":1764749521500,"cwd":"/work/project",
@@ -31,14 +31,18 @@ adds a final update when its job settles:
 
 - `s` / `e` — start and end time in epoch milliseconds.
 - `q` — the session event `seq` of the call, the handle back into the session log.
-- `x` — exit code (`null` for a signal), plus `to`/`ab`/`bg`/`deny` flags.
+- `x` — exit code (`null` for a signal or a killed tmux job), plus
+  `to`/`ab`/`bg`/`deny` flags.
+- `t` / `bg` / `job` — a tracked `tmux-jobs` command uses `t: "tmux_jobs"`,
+  `bg: 1`, and the tmux job id in `job`; an auto-adopted tmux pane keeps the
+  original shell tool's `t` and `id`.
 - `files` — paths **observed** being written while the command ran, by a Python
   hook inside the process and a bounded directory watch outside it. A re-run that
   overwrites an output is recorded as its own entry, so a file's full write
   history survives.
-- `id` / `u` — a background call has an `id` shared by its base record and final
-  update; `u: 1` marks the final update. Queries collapse the pair, so one call
-  is still one answer.
+- `id` / `u` — a background or tmux call has an `id` shared by its base record
+  and final update; `u: 1` marks the final update. Queries collapse the pair,
+  union their file lists, prefer the update, and show one command as one answer.
 
 Nothing here is written on the reply path: the `tools/result` listener only
 queues a record, and a background drain performs the I/O.
@@ -94,7 +98,7 @@ instead of silently recording nothing.
 | --- | --- | --- |
 | `root` | `$DSH_HOME/bash_his` | History root; a relative path resolves against `$DSH_HOME`. |
 | `maxQueuedRecords` | `512` | Queue depth before the oldest record is dropped. |
-| `traceDir` | `$TMPDIR/dsh-bash-history/<pid>` | Where Python write traces land; read once, then deleted. |
+| `traceDir` | `$TMPDIR/dsh-bash-history/<pid>` | Where Python write traces are precreated and read; deleted after each command or finished tmux job. |
 | `maxTrackedFiles` | `24` | Paths recorded per command. |
 | `pythonHook` | `true` | Put the Python hook on `PYTHONPATH`. |
 | `maxTraceBytes` | `256 KiB` | Most of one trace file to read. |
@@ -104,8 +108,8 @@ instead of silently recording nothing.
 | `watchMaxDirs` | `128` | Most directories watched at once. |
 | `watchSkipDirs` | `[".git"]` | Directory names never descended into. |
 | `flushTimeoutMs` | `2000` | Longest shutdown wait for queued writes. |
-| `queryMaxBytes` | `8 MiB` | Budget for one `stats` read. |
-| `queryMaxRecords` | `20000` | Record cap for one `stats` read. |
+| `queryMaxBytes` | `8 MiB` | Read budget for one session `stats` scan. |
+| `queryMaxRecords` | `20000` | Raw-match budget for coalesced queries and record cap for one session `stats` scan. |
 | `scanMaxBytes` | `256 MiB` | Budget for one `list`/`search`/`file` scan. |
 | `scanMaxMs` | `5000` | Time budget for one scan. |
 | `queryMaxSessions` | `200` | Sessions considered by `scope: "all"`. |
@@ -160,20 +164,40 @@ directory: a tree too wide or too deep degrades to watching less instead of
 exhausting `fs.inotify.max_user_watches`.
 
 `FSEvents` replays events buffered before a watch begins, so the watcher
-snapshots every watched directory's entry times first and keeps an event only
-when the path is new or its time advanced. Every stored path is resolved with
-`realpath`, so a file reached through a symlinked directory is one entry. A
-directory is kept only when no known file inside it is, and the session
-directory itself is never reported.
+snapshots every watched directory's entry `mtime` and `ctime` first and keeps an
+event only when the path is new or either time advanced. Comparing `ctime` too
+catches an overwrite that preserves `mtime` (`cp -p`, restored timestamps). Every
+stored path is resolved with `realpath`, so a file reached through a symlinked
+directory is one entry. A directory is kept only when no known file inside it
+is, and the session directory itself is never reported.
 
-A subdirectory created while the command runs is reported as one entry but is
-not watched, so files written inside it during the same command are missed.
+A subdirectory created while the command runs is watched as soon as the event
+arrives: it is seeded with its current entries and attaches recursively within
+the same `watchDepth`, `watchMaxDirs`, symlink and skip rules. Files written
+inside a new directory during the same command are therefore reported too, and
+a directory created during the stop grace window is still attached before the
+watcher closes.
 
 A background or promoted call keeps its trace file and watcher open after the
 tool returns. The base record is written immediately; when the job settles, the
 plugin appends a final update with the settlement time, its exit status when the
 job reports one, and the cumulative file list. Queries collapse the base and
 update by `id`.
+
+**tmux jobs.** The plugin also provides a `bashHistory` service consumed by
+`tmux-jobs` when that plugin is loaded. An explicit `tmux_jobs start` precreates
+a trace for the job before its runner is written; the runner clears any stale
+inherited `DSH_TRACE_FILE`, exports `DSH_TRACE_FILE` and the Python hook's
+`PYTHONPATH`, and the plugin records the job's base record once the pane
+exists. The runner environment lasts for the life of the pane, so a Python
+process that starts later still reports into that trace. An auto-adopted tmux
+pane cannot change its environment and is covered by the directory watcher; its
+history update uses the original shell call's `id`, tool name and start time so
+it coalesces with that call. When the job finishes (or is killed, recorded as
+`x: null`), the plugin appends a final `u: 1` update, unions the traced and
+watched paths, and deletes the trace. Reloading the harness resumes running
+jobs against their persisted `historyTracePath`, keeping the existing trace
+content so files written before and after the restart are both attributed.
 
 A re-run that overwrites an output is a new record: the same path maps to
 different commands at different times, and `action: "file"` lists them newest
@@ -190,6 +214,10 @@ first, so the oldest is the creator and the newest explains the current content.
 - A process started with `python -S` skips `site`, and `python -I` ignores
   `PYTHONPATH`; either installs no hook.
 - A file deleted before the record is written is not recorded.
+- An auto-adopted tmux pane does not inherit the Python hook environment; files
+  written by Python inside it are attributed only when the directory watcher
+  sees them within its bounds. Use `tmux_jobs start` for hook plus watcher
+  tracing.
 - Parallel tool results in one batch share a `seq`; read the surrounding window.
 - `scope: "all"` covers at most `queryMaxSessions` sessions, most recently
   active first.

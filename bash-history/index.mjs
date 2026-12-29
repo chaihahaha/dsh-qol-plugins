@@ -50,6 +50,54 @@ export function apply(ctx, config = {}) {
   ctx.on('tools/result', recorder.onResult)
   ctx.tools.register(createHistoryTool({ ctx, config: resolved, store, recorder }))
 
+  // Offer tracking to tmux-jobs (loaded after this plugin) without requiring
+  // it: a composition without that plugin simply never calls the service.
+  const warn = message => {
+    try {
+      ctx.logger.warn?.(`bash-history: ${message}`)
+    } catch {
+      // A logger failure must not stop the plugin.
+    }
+  }
+  const historyService = {
+    beginTmuxJob(info) {
+      try {
+        return recorder.beginTmuxJob(info)
+      } catch (error) {
+        warn(`could not begin tmux tracking: ${error instanceof Error ? error.message : String(error)}`)
+        return {}
+      }
+    },
+    markTmuxJobStarted(jobId) {
+      try {
+        recorder.markTmuxJobStarted(jobId)
+      } catch (error) {
+        warn(`could not record tmux job start: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    endTmuxJob(jobId, outcome) {
+      try {
+        recorder.endTmuxJob(jobId, outcome)
+      } catch (error) {
+        warn(`could not record tmux job finish: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+    abortTmuxJob(jobId) {
+      try {
+        recorder.abortTmuxJob(jobId)
+      } catch (error) {
+        warn(`could not abort tmux tracking: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    },
+  }
+  if (typeof ctx.provide === 'function') {
+    try {
+      ctx.provide('bashHistory', historyService)
+    } catch (error) {
+      warn(`could not provide bashHistory service: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   ctx.effect(() => () => recorder.shutdown(resolved.flushTimeoutMs))
 
   // Background shell jobs keep writing after the tool returns. Follow the
