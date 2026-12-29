@@ -137,6 +137,27 @@ test('leaves the standard library working', { skip: SKIP }, async () => {
   assert.ok((await tracePaths(trace)).includes(join(project, 'a.csv')))
 })
 
+test('keeps hooked builtins from binding when a class aliases them', { skip: SKIP }, async () => {
+  const project = await realpath(await mkdtemp(join(workspace, 'alias-')))
+  const trace = join(workspace, 'alias.jsonl')
+  const code = [
+    'import builtins, io, os',
+    'assert io.open is builtins.open, "open aliases must stay identical"',
+    'class Accessor:',
+    '    open = io.open',
+    '    mkdir = os.mkdir',
+    'accessor = Accessor()',
+    'with accessor.open("made.txt", "w") as handle:',
+    '    handle.write("x")',
+    'accessor.mkdir("made-dir", 0o777)',
+  ].join('\n')
+  const { status, stderr } = await runPython(code, { cwd: project, trace })
+  assert.equal(status, 0, stderr)
+  const paths = await tracePaths(trace)
+  assert.ok(paths.includes(join(project, 'made.txt')))
+  assert.ok(paths.includes(join(project, 'made-dir')))
+})
+
 test('a program started with -S bypasses the hook', { skip: SKIP }, async () => {
   const project = await realpath(await mkdtemp(join(workspace, 'nos-')))
   const trace = join(workspace, 'nos.jsonl')

@@ -110,26 +110,49 @@ def _emit(path):
         _local.inside = False
 
 
-def _install(module, name, report):
-    """Replace one module attribute with a reporting wrapper."""
-    original = getattr(module, name, None)
-    if original is None or getattr(original, "_dsh_traced", False):
-        return
+class _TracedCallable:
+    """A reporting wrapper that never binds as a method on a class.
 
-    def wrapper(*args, **kwargs):
-        result = original(*args, **kwargs)
+    The standard library copies these builtins onto classes, e.g.
+    `pathlib._NormalAccessor.open = io.open` on Python <= 3.10. A plain
+    function assigned there becomes a descriptor: accessing it through an
+    instance binds the accessor as an extra leading argument, turning `mode`
+    into a `PosixPath` and raising `TypeError` inside `torch`/`pathlib`.
+    Builtin functions do not bind; this callable keeps that property.
+    """
+
+    def __init__(self, original, report, name):
+        self._original = original
+        self._report = report
+        self._dsh_traced = True
+        self.__wrapped__ = original
+        self.__name__ = getattr(original, "__name__", name)
+        self.__doc__ = getattr(original, "__doc__", None)
+        self.__qualname__ = getattr(original, "__qualname__", self.__name__)
+        self.__module__ = getattr(original, "__module__", None)
+
+    def __call__(self, *args, **kwargs):
+        result = self._original(*args, **kwargs)
         try:
-            for path in report(args, kwargs):
+            for path in self._report(args, kwargs):
                 _emit(path)
         except Exception:
             pass
         return result
 
-    wrapper._dsh_traced = True
-    wrapper.__wrapped__ = original
-    wrapper.__name__ = getattr(original, "__name__", name)
-    wrapper.__doc__ = getattr(original, "__doc__", None)
+    def __get__(self, instance, owner=None):
+        # Kept for callers that inspect the descriptor protocol directly.
+        return self
+
+
+def _install(module, name, report):
+    """Replace one module attribute with a reporting wrapper."""
+    original = getattr(module, name, None)
+    if original is None or getattr(original, "_dsh_traced", False):
+        return None
+    wrapper = _TracedCallable(original, report, name)
     setattr(module, name, wrapper)
+    return wrapper
 
 
 def _open_report(args, kwargs):
@@ -184,8 +207,14 @@ def _activate():
     except Exception:
         _fd = None
         return
-    _install(builtins, "open", _open_report)
-    _install(io, "open", _open_report)
+    original_open = builtins.open
+    open_wrapper = _install(builtins, "open", _open_report)
+    if open_wrapper is not None and getattr(io, "open", None) is original_open:
+        # `io.open is open` before wrapping; keep them the same object so an
+        # alias copied onto a class (pathlib) sees the non-binding wrapper.
+        io.open = open_wrapper
+    else:
+        _install(io, "open", _open_report)
     _install(os, "open", _os_open_report)
     _install(os, "mkdir", _first_report)
     _install(os, "makedirs", _first_report)
