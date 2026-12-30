@@ -194,6 +194,42 @@ test('node and root views carry turn, event, and time metadata', () => {
   assert.match(roots, /\[n1\] L0 turn 1/)
 })
 
+test('split leaf digest previews user and agent fields separately', () => {
+  const fixture = createFixture()
+  const userSummary = `user ${'u'.repeat(600)}`
+  const agentSummary = `agent ${'a'.repeat(600)}`
+  const node = makeLeafNode(fixture.meta, {
+    turn: 1,
+    summary: `User request:\n${userSummary}\n\nAgent work:\n${agentSummary}`,
+    userSummary,
+    agentSummary,
+    tokens: 300,
+    timeStart: 1_000,
+    timeEnd: 1_050,
+    seqStart: 10,
+    seqEnd: 19,
+  })
+  fixture.nodes.set(node.id, node)
+  attachLeaf(fixture.meta, node)
+
+  const digest = renderDigest({
+    meta: fixture.meta,
+    getNode: fixture.getNode,
+    budget: 10_000,
+    measure: estimateTextTokens,
+    headerLine: 'Header.',
+    previewChars: 60,
+  })
+  assert.ok(digest !== null)
+  assert.match(digest.text, /User: user u+…/)
+  assert.match(digest.text, /Agent: agent a+…/)
+
+  const overview = renderNodeOverview(node, fixture.getNode, { previewChars: 160 })
+  assert.match(overview, /User request:\nuser u+/)
+  assert.match(overview, /Agent work:\nagent a+/)
+  assert.match(overview, /This is a leaf/)
+})
+
 test('digest rendering stays under the supplied message budget', async () => {
   const fixture = createFixture()
   for (let turn = 1; turn <= 47; turn += 1) {

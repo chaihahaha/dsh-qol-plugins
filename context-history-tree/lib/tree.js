@@ -43,7 +43,7 @@ export function hasLeaf(meta, turn) {
   return meta.leafByTurn[String(turn)] !== undefined
 }
 
-export function makeLeafNode(meta, { turn, summary, tokens, timeStart, timeEnd, seqStart, seqEnd, now = Date.now() }) {
+export function makeLeafNode(meta, { turn, summary, userSummary, agentSummary, tokens, timeStart, timeEnd, seqStart, seqEnd, now = Date.now() }) {
   return {
     id: allocateNodeId(meta),
     level: 0,
@@ -55,6 +55,8 @@ export function makeLeafNode(meta, { turn, summary, tokens, timeStart, timeEnd, 
     seqStart,
     seqEnd,
     summary,
+    ...(typeof userSummary === 'string' ? { userSummary } : {}),
+    ...(typeof agentSummary === 'string' ? { agentSummary } : {}),
     tokens,
     createdAt: now,
   }
@@ -169,10 +171,57 @@ export function digestPreviewChars(level, maxChars) {
   return Math.max(80, Math.round(maxChars / (level + 1)))
 }
 
+export function hasLeafSections(node) {
+  return typeof node?.userSummary === 'string' || typeof node?.agentSummary === 'string'
+}
+
+/**
+ * Full stored summary text for a node. Split leaves use their two sections
+ * (user request and agent work) without digest preview truncation; legacy
+ * leaves and parent nodes use the single summary string.
+ */
+export function fullSummaryText(node) {
+  if (hasLeafSections(node)) {
+    const sections = []
+    if (typeof node.userSummary === 'string') {
+      sections.push(`User request:\n${node.userSummary}`)
+    }
+    if (typeof node.agentSummary === 'string') {
+      sections.push(`Agent work:\n${node.agentSummary}`)
+    }
+    const text = sections.join('\n\n')
+    if (text.length > 0) return text
+  }
+  return String(node?.summary ?? '')
+}
+
+export function previewText(text, limit) {
+  const flat = collapseWhitespace(text)
+  if (!Number.isFinite(limit)) return flat
+  if (limit <= 0) return ''
+  const points = codePoints(flat)
+  if (points.length <= limit) return flat
+  return `${points.slice(0, Math.max(0, limit - 1)).join('')}…`
+}
+
+function summaryPreview(node, limit) {
+  if (hasLeafSections(node)) {
+    const parts = []
+    if (typeof node.userSummary === 'string') {
+      parts.push(`User: ${previewText(node.userSummary, limit)}`)
+    }
+    if (typeof node.agentSummary === 'string') {
+      parts.push(`Agent: ${previewText(node.agentSummary, limit)}`)
+    }
+    if (parts.length > 0) return parts.join(' | ')
+  }
+  return previewText(node.summary, limit)
+}
+
 export function renderNodeLine(node, previewChars = Number.POSITIVE_INFINITY) {
   const summary = Number.isFinite(previewChars)
-    ? previewText(node.summary, previewChars)
-    : collapseWhitespace(node.summary)
+    ? summaryPreview(node, previewChars)
+    : collapseWhitespace(fullSummaryText(node))
   return `- [${node.id}] L${node.level} ${formatTurnRange(node)} ${formatTimeRange(node)}: ${summary}`
 }
 
@@ -284,17 +333,8 @@ function codePoints(text) {
   return Array.from(String(text))
 }
 
-export function previewText(text, limit) {
-  const flat = collapseWhitespace(text)
-  if (!Number.isFinite(limit)) return flat
-  if (limit <= 0) return ''
-  const points = codePoints(flat)
-  if (points.length <= limit) return flat
-  return `${points.slice(0, Math.max(0, limit - 1)).join('')}…`
-}
-
 export function renderPreviewLine(node, previewChars) {
-  return `- [${node.id}] L${node.level} ${formatTurnRange(node)} ${formatTimeRange(node)}: ${previewText(node.summary, previewChars)}`
+  return `- [${node.id}] L${node.level} ${formatTurnRange(node)} ${formatTimeRange(node)}: ${summaryPreview(node, previewChars)}`
 }
 
 function rootList(meta, getNode, previewChars) {
@@ -324,11 +364,22 @@ export function renderRoots(meta, getNode, { previewChars }) {
 export function renderNodeOverview(node, getNode, { previewChars }) {
   const head = `Node ${node.id} — level ${node.level}, ${formatTurnRange(node)}, events ${node.seqStart}-${node.seqEnd}, ${formatTimeRange(node)}.`
   if (node.childIds.length === 0) {
+    const summaryLines = []
+    if (hasLeafSections(node)) {
+      if (typeof node.userSummary === 'string') {
+        summaryLines.push('User request:', node.userSummary)
+      }
+      if (typeof node.agentSummary === 'string') {
+        if (summaryLines.length > 0) summaryLines.push('')
+        summaryLines.push('Agent work:', node.agentSummary)
+      }
+    } else {
+      summaryLines.push('Leaf summary:', node.summary)
+    }
     return [
       head,
       '',
-      'Leaf summary:',
-      node.summary,
+      ...summaryLines,
       '',
       'This is a leaf. Call history_node with action="original" to read the turn transcript.',
     ].join('\n')

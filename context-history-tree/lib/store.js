@@ -24,6 +24,8 @@ export const historyNodeSchema = z.object({
   seqStart: z.number().int().min(0),
   seqEnd: z.number().int().min(0),
   summary: z.string(),
+  userSummary: z.string().optional(),
+  agentSummary: z.string().optional(),
   tokens: z.number().int().min(0),
   createdAt: z.number().int(),
 })

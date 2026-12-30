@@ -47,7 +47,11 @@ export function selectSummaryReasoningEffort(config, modelInfo) {
 }
 
 export function defaultSummaryMaxTokens(config, options = {}) {
-  const leafTokens = Number.isFinite(config?.leafTokens) ? config.leafTokens : 1_024
+  const leafTokens = Number.isFinite(options.targetTokens)
+    ? options.targetTokens
+    : Number.isFinite(config?.leafTokens)
+      ? config.leafTokens
+      : 1_024
   if (options.reasoningOff === true) return leafTokens
   return Math.min(
     MAX_SUMMARY_MAX_TOKENS,
@@ -65,6 +69,11 @@ export function defaultSummaryMaxTokens(config, options = {}) {
  * and whether maxTokens should be omitted so the model uses its own output default.
  */
 export function summaryRequestLimits(config, modelInfo, options = {}) {
+  const targetTokens = Number.isFinite(options.targetTokens)
+    ? options.targetTokens
+    : Number.isFinite(config?.leafTokens)
+      ? config.leafTokens
+      : 1_024
   const contextWindow = Number.isFinite(modelInfo?.context?.contextWindow)
     && modelInfo.context.contextWindow > 0
     ? modelInfo.context.contextWindow
@@ -86,6 +95,7 @@ export function summaryRequestLimits(config, modelInfo, options = {}) {
       if (contextInputChars < maxInputChars) maxInputChars = contextInputChars
     }
     return {
+      targetTokens,
       requestedMaxTokens: -1,
       maxOutputTokens: undefined,
       maxInputChars,
@@ -97,7 +107,7 @@ export function summaryRequestLimits(config, modelInfo, options = {}) {
 
   const requestedMaxTokens = config.summaryMaxTokens > 0
     ? config.summaryMaxTokens
-    : defaultSummaryMaxTokens(config, options)
+    : defaultSummaryMaxTokens(config, { ...options, targetTokens })
   let maxOutputTokens = requestedMaxTokens
   let maxInputChars = configuredMaxInputChars
   let outputClamped = false
@@ -118,6 +128,7 @@ export function summaryRequestLimits(config, modelInfo, options = {}) {
   }
 
   return {
+    targetTokens,
     requestedMaxTokens,
     maxOutputTokens,
     maxInputChars,

@@ -23,6 +23,7 @@ import {
   cloneMeta,
   createSessionMeta,
   estimateTextTokens,
+  fullSummaryText,
   makeLeafNode,
   makeParentNode,
   growCanonicalTree,
@@ -38,13 +39,18 @@ import {
   TREE_SOURCE_KIND,
 } from './lib/transcript.js'
 import {
+  capLeafSections,
   capSummary,
   estimateSummaryTokens,
-  fallbackLeafSummary,
+  fallbackAgentSummary,
   fallbackParentSummary,
-  leafPrompt,
+  fallbackUserSummary,
+  leafAgentPrompt,
+  leafSectionTokenBudgets,
+  leafUserPrompt,
   parentPrompt,
   resolveSummaryRequest,
+  retargetSummaryRequest,
   summarize,
 } from './lib/summarize.js'
 import { createFileLogger } from './lib/log.js'
@@ -59,6 +65,8 @@ export const inject = ['tools', 'llm', 'agents', 'storageDomain', 'sessionQuery'
 
 export const Config = z.object({
   leafTokens: z.number().step(1).min(128).max(8192).default(1024),
+  leafUserTokens: z.number().step(1).min(0).max(8192).default(0),
+  leafAgentTokens: z.number().step(1).min(0).max(8192).default(0),
   summaryMaxTokens: z.number().step(1).min(-1).max(65536).default(0),
   summaryReasoningEffort: z.string().default(''),
   fanout: z.number().step(1).min(2).max(64).default(20),
@@ -89,6 +97,8 @@ function errorMessage(error) {
 function resolveConfig(raw) {
   const config = {
     leafTokens: raw.leafTokens ?? 1024,
+    leafUserTokens: raw.leafUserTokens ?? 0,
+    leafAgentTokens: raw.leafAgentTokens ?? 0,
     summaryMaxTokens: raw.summaryMaxTokens ?? 0,
     summaryReasoningEffort: String(raw.summaryReasoningEffort ?? '').trim(),
     fanout: raw.fanout ?? 20,
@@ -104,6 +114,14 @@ function resolveConfig(raw) {
   }
   if ((config.summarizationProvider.length === 0) !== (config.summarizationModel.length === 0)) {
     throw new Error('context-history-tree: set both summarizationProvider and summarizationModel, or leave both empty')
+  }
+  const hasUserTokens = config.leafUserTokens > 0
+  const hasAgentTokens = config.leafAgentTokens > 0
+  if (hasUserTokens !== hasAgentTokens) {
+    throw new Error('context-history-tree: set both leafUserTokens and leafAgentTokens, or leave both 0 for the automatic 1:3 split')
+  }
+  if (hasUserTokens && config.leafUserTokens + config.leafAgentTokens > config.leafTokens) {
+    throw new Error('context-history-tree: leafUserTokens + leafAgentTokens must not exceed leafTokens')
   }
   if (config.summaryMaxTokens > 0 && config.summaryMaxTokens < config.leafTokens) {
     throw new Error('context-history-tree: summaryMaxTokens must be 0 (auto), -1 (model default), or at least leafTokens')
@@ -236,6 +254,7 @@ export async function apply(ctx, rawConfig) {
       target: request.target,
       contextWindow: request.contextWindow,
       maxInputChars: request.maxInputChars,
+      targetTokens: request.targetTokens,
       requestedMaxTokens: request.requestedMaxTokens,
       requestMaxTokens: request.maxOutputTokens,
       outputClamped: request.outputClamped || undefined,
@@ -332,9 +351,9 @@ export async function apply(ctx, rawConfig) {
       if (rootIndex !== -1) state.meta.roots.splice(rootIndex, 1)
       await persistMeta(state)
     }
-    let request
+    let baseRequest
     try {
-      request = await resolveSummaryRequest(ctx, config, agent, signal)
+      baseRequest = await resolveSummaryRequest(ctx, config, agent, signal)
     } catch (error) {
       logWarn(`context-history-tree: summary request resolution failed for turn ${turn}: ${errorMessage(error)}`, {
         sessionId: state.sessionId,
@@ -343,77 +362,140 @@ export async function apply(ctx, rawConfig) {
       })
     }
     if (signal.aborted || state.abort.signal.aborted || unloading) return
-    const maxInputChars = request?.maxInputChars ?? config.maxInputChars
+    const budgets = leafSectionTokenBudgets(config)
+    const userRequest = retargetSummaryRequest(config, baseRequest, budgets.userTokens)
+    const agentRequest = retargetSummaryRequest(config, baseRequest, budgets.agentTokens)
+    const maxInputChars = Math.max(
+      baseRequest?.maxInputChars ?? config.maxInputChars,
+      userRequest?.maxInputChars ?? config.maxInputChars,
+      agentRequest?.maxInputChars ?? config.maxInputChars,
+    )
     const eventLog = events ?? await readEvents(state.sessionId)
     if (signal.aborted || state.abort.signal.aborted || unloading) return
     const turnData = extractTurn(eventLog, turn, {
       maxTotalChars: maxInputChars,
     })
     if (turnData === undefined) return
-    let summary
-    let prompt
+    let nodeInput
     if (turnData.text.trim().length === 0) {
-      summary = EMPTY_TURN_SUMMARY
       fileLog.info('leaf empty', {
         sessionId: state.sessionId,
         phase: 'leaf',
         turn,
         messageCount: turnData.messageCount,
-        ...summaryRequestFields(request),
+        ...summaryRequestFields(baseRequest),
       })
+      const summary = capSummary(EMPTY_TURN_SUMMARY, config)
+      nodeInput = { summary, tokens: estimateSummaryTokens(summary) }
     } else {
-      prompt = leafPrompt(turnData, config, maxInputChars)
-      try {
-        const result = await withSummaryPermit(() => summarize(ctx, config, agent, prompt, signal, request))
-        summary = result.text
-        fileLog.info('leaf summary ok', {
-          sessionId: state.sessionId,
-          phase: 'leaf',
-          turn,
-          seqStart: turnData.seqStart,
-          seqEnd: turnData.seqEnd,
-          messageCount: turnData.messageCount,
-          turnDataChars: turnData.text.length,
-          promptChars: prompt.length,
-          inputTruncated: turnData.text.includes('characters omitted from the middle') || prompt.includes('characters omitted'),
-          ...result.diagnostics,
-          summaryChars: summary.length,
-        })
-        if (result.diagnostics.finish === 'max-tokens') {
-          logWarn(`context-history-tree: leaf summary for turn ${turn} hit the output cap; the summary may be truncated`, {
+      const sectionSpecs = [
+        {
+          key: 'user',
+          sourceText: String(turnData.userText ?? '').trim(),
+          emptyText: '[No user message in this turn.]',
+          request: userRequest,
+          buildPrompt: () => leafUserPrompt(turnData, config, userRequest?.maxInputChars ?? maxInputChars),
+          fallback: () => fallbackUserSummary(turnData),
+        },
+        {
+          key: 'agent',
+          sourceText: String(turnData.agentText ?? '').trim(),
+          emptyText: '[No agent work in this turn.]',
+          request: agentRequest,
+          buildPrompt: () => leafAgentPrompt(turnData, config, agentRequest?.maxInputChars ?? maxInputChars),
+          fallback: () => fallbackAgentSummary(turnData),
+        },
+      ]
+      const rawSections = {}
+      for (const section of sectionSpecs) {
+        if (signal.aborted || state.abort.signal.aborted || unloading) return
+        if (section.sourceText.length === 0) {
+          rawSections[section.key] = section.emptyText
+          fileLog.info('leaf section empty', {
             sessionId: state.sessionId,
             phase: 'leaf',
+            section: section.key,
             turn,
-            ...result.diagnostics,
+            messageCount: turnData.messageCount,
+            targetTokens: section.request?.targetTokens,
           })
+          continue
         }
-      } catch (error) {
-        if (signal.aborted || state.abort.signal.aborted || unloading) return
-        const diagnostics = error?.diagnostics ?? {}
-        logWarn(`context-history-tree: leaf summary failed for turn ${turn}: ${errorMessage(error)}`, {
-          sessionId: state.sessionId,
-          phase: 'leaf',
-          turn,
-          seqStart: turnData.seqStart,
-          seqEnd: turnData.seqEnd,
-          messageCount: turnData.messageCount,
-          turnDataChars: turnData.text.length,
-          promptChars: prompt.length,
-          inputTruncated: turnData.text.includes('characters omitted from the middle') || prompt.includes('characters omitted'),
-          ...summaryRequestFields(request),
-          ...diagnostics,
-          fallback: true,
-          error: errorMessage(error),
-        })
-        summary = fallbackLeafSummary(turnData, config)
+        const prompt = section.buildPrompt()
+        const inputTruncated = section.sourceText.includes('characters omitted from the middle')
+          || prompt.includes('characters omitted')
+        try {
+          const result = await withSummaryPermit(() => summarize(ctx, config, agent, prompt, signal, section.request))
+          rawSections[section.key] = result.text
+          fileLog.info('leaf summary ok', {
+            sessionId: state.sessionId,
+            phase: 'leaf',
+            section: section.key,
+            turn,
+            seqStart: turnData.seqStart,
+            seqEnd: turnData.seqEnd,
+            messageCount: turnData.messageCount,
+            turnDataChars: section.sourceText.length,
+            promptChars: prompt.length,
+            inputTruncated,
+            ...result.diagnostics,
+            summaryChars: result.text.length,
+          })
+          if (result.diagnostics.finish === 'max-tokens') {
+            logWarn(`context-history-tree: leaf ${section.key} summary for turn ${turn} hit the output cap; the summary may be truncated`, {
+              sessionId: state.sessionId,
+              phase: 'leaf',
+              section: section.key,
+              turn,
+              ...result.diagnostics,
+            })
+          }
+        } catch (error) {
+          if (signal.aborted || state.abort.signal.aborted || unloading) return
+          const diagnostics = error?.diagnostics ?? {}
+          logWarn(`context-history-tree: leaf ${section.key} summary failed for turn ${turn}: ${errorMessage(error)}`, {
+            sessionId: state.sessionId,
+            phase: 'leaf',
+            section: section.key,
+            turn,
+            seqStart: turnData.seqStart,
+            seqEnd: turnData.seqEnd,
+            messageCount: turnData.messageCount,
+            turnDataChars: section.sourceText.length,
+            promptChars: prompt.length,
+            inputTruncated,
+            ...summaryRequestFields(section.request),
+            ...diagnostics,
+            fallback: true,
+            error: errorMessage(error),
+          })
+          rawSections[section.key] = section.fallback()
+        }
       }
+      if (signal.aborted || state.abort.signal.aborted || unloading) return
+      const sections = capLeafSections(rawSections.user, rawSections.agent, config)
+      const summary = fullSummaryText(sections)
+      nodeInput = {
+        summary,
+        userSummary: sections.userSummary,
+        agentSummary: sections.agentSummary,
+        tokens: estimateSummaryTokens(summary),
+      }
+      fileLog.info('leaf sections built', {
+        sessionId: state.sessionId,
+        phase: 'leaf',
+        turn,
+        userTokens: budgets.userTokens,
+        agentTokens: budgets.agentTokens,
+        userSummaryChars: sections.userSummary.length,
+        agentSummaryChars: sections.agentSummary.length,
+        summaryChars: summary.length,
+      })
     }
     if (signal.aborted || state.abort.signal.aborted || unloading) return
-    summary = capSummary(summary, config)
     const node = makeLeafNode(state.meta, {
       turn,
-      summary,
-      tokens: estimateSummaryTokens(summary),
+      ...nodeInput,
       timeStart: turnData.timeStart,
       timeEnd: turnData.timeEnd,
       seqStart: turnData.seqStart,
@@ -748,7 +830,7 @@ export async function apply(ctx, rawConfig) {
           `Leaf ${node.id}, turn ${node.turnStart} (events ${turnData.seqStart}-${turnData.seqEnd}, ${formatTimeRange(node)}).`,
           '',
           'Leaf summary:',
-          node.summary,
+          fullSummaryText(node),
           '',
           `Original transcript, characters ${slice.start}-${slice.end} of ${slice.total}:`,
           slice.text.length === 0 ? '(empty)' : slice.text,

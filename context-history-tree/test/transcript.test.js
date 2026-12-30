@@ -107,3 +107,51 @@ test('character slicing uses code points', () => {
   assert.equal(slice.text, '😀')
   assert.equal(slice.total, 3)
 })
+
+test('summary input splits user and agent text and drops reasoning while original keeps it', () => {
+  const events = [
+    event(0, 1_000, 'turn/start', { turn: 1 }),
+    event(1, 1_010, 'user/message', {
+      role: 'user',
+      id: 'u1',
+      content: [{ type: 'text', text: 'Do it' }],
+      source: { kind: 'user' },
+    }),
+    event(2, 1_020, 'assistant/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'assistant',
+        id: 'a1',
+        content: [
+          { type: 'reasoning', text: 'secret thoughts' },
+          { type: 'text', text: 'Done' },
+          { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"cmd":"ls"}' },
+        ],
+        source: { kind: 'model' },
+      },
+      stream: [],
+    }),
+    event(3, 1_030, 'tool/result', {
+      turn: 1,
+      step: 1,
+      message: {
+        role: 'tool',
+        id: 't1',
+        toolCallId: 'c1',
+        content: [{ type: 'text', text: 'ok' }],
+        source: { kind: 'tool', callId: 'c1' },
+      },
+    }),
+    event(4, 1_040, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+  ]
+  const summaryView = extractTurn(events, 1)
+  assert.match(summaryView.userText, /USER: Do it/)
+  assert.match(summaryView.agentText, /ASSISTANT: Done/)
+  assert.match(summaryView.agentText, /TOOL RESULT \(bash\): ok/)
+  assert.doesNotMatch(summaryView.text, /secret thoughts/)
+
+  const original = extractTurn(events, 1, { full: true, includeSeqs: true })
+  assert.match(original.text, /\[seq 2\] ASSISTANT: \[reasoning\]\nsecret thoughts\n\[\/reasoning\]/)
+  assert.match(original.text, /\[tool call: bash/)
+})

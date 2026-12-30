@@ -109,3 +109,24 @@ test('reasoning-off summaries use the leaf target as the automatic output cap', 
   assert.equal(limits.requestedMaxTokens, 1024)
   assert.equal(limits.maxOutputTokens, 1024)
 })
+
+test('a section target overrides the automatic output cap per call', () => {
+  const config = {
+    leafTokens: 1024,
+    summaryMaxTokens: 0,
+    maxInputChars: 120_000,
+  }
+  const user = summaryRequestLimits(config, undefined, { reasoningOff: true, targetTokens: 256 })
+  assert.equal(user.targetTokens, 256)
+  assert.equal(user.requestedMaxTokens, 256)
+  assert.equal(user.maxOutputTokens, 256)
+
+  const agent = summaryRequestLimits(config, undefined, { reasoningOff: true, targetTokens: 768 })
+  assert.equal(agent.targetTokens, 768)
+  assert.equal(agent.requestedMaxTokens, 768)
+  assert.equal(agent.maxOutputTokens, 768)
+
+  assert.equal(defaultSummaryMaxTokens({ leafTokens: 1024 }, { targetTokens: 256 }), 2304)
+  assert.equal(defaultSummaryMaxTokens({ leafTokens: 1024 }, { reasoningOff: true, targetTokens: 256 }), 256)
+  assert.equal(defaultSummaryMaxTokens({ leafTokens: 1024 }, { targetTokens: 768 }), 3072)
+})

@@ -79,7 +79,7 @@ function truncateMiddle(text, limit) {
   return `${text.slice(0, head)}${marker}${tail === 0 ? '' : text.slice(-tail)}`
 }
 
-function formatBlocks(blocks, { limit }) {
+function formatBlocks(blocks, { limit, includeReasoning = false }) {
   const parts = []
   for (const block of Array.isArray(blocks) ? blocks : []) {
     switch (block?.type) {
@@ -87,6 +87,9 @@ function formatBlocks(blocks, { limit }) {
         parts.push(block.text)
         break
       case 'reasoning':
+        if (includeReasoning && typeof block.text === 'string' && block.text.length > 0) {
+          parts.push(`[reasoning]\n${block.text}\n[/reasoning]`)
+        }
         break
       case 'tool-call': {
         const argumentLimit = Number.isFinite(limit) ? Math.min(limit, 2000) : Number.POSITIVE_INFINITY
@@ -118,9 +121,9 @@ function sourceLabel(message) {
   return `USER(${kind})`
 }
 
-function formatMessage(message, { callNames, event, limit, includeSeq }) {
+function formatMessage(message, { callNames, event, limit, includeSeq, includeReasoning }) {
   const prefix = includeSeq ? `[seq ${event.seq}] ` : ''
-  const content = formatBlocks(message.content, { limit })
+  const content = formatBlocks(message.content, { limit, includeReasoning })
   const role = message.role
   if (role === 'user') {
     return `${prefix}${sourceLabel(message)}: ${content}`
@@ -159,6 +162,8 @@ function capTotal(text, maxTotalChars) {
  * @param options.maxCharsPerMessage - per-message budget when not full.
  * @param options.maxToolResultChars - per-tool-result budget when not full.
  * @param options.maxTotalChars - total budget when not full.
+ * @param options.includeReasoning - include reasoning blocks; defaults to
+ *   true in full/original mode and false for summary input.
  */
 export function extractTurn(events, turn, options = {}) {
   const {
@@ -168,6 +173,7 @@ export function extractTurn(events, turn, options = {}) {
     maxToolResultChars = 2000,
     maxTotalChars = 120000,
   } = options
+  const includeReasoning = options.includeReasoning ?? full
   const window = findWindow(events, turn)
   if (window === undefined) return undefined
 
@@ -189,6 +195,8 @@ export function extractTurn(events, turn, options = {}) {
   })
 
   const parts = []
+  const userParts = []
+  const agentParts = []
   let messageCount = 0
   for (const event of candidates) {
     const message = messageOf(event)
@@ -197,7 +205,10 @@ export function extractTurn(events, turn, options = {}) {
     if (event.type === 'user/message') {
       const kind = event.data?.source?.kind
       if (SKIPPED_USER_SOURCES.has(kind)) continue
-      if (hasRealUser && kind !== 'user') continue
+      // Summary input prefers real user messages and drops auxiliary injected
+      // user messages when a real one exists. The original transcript keeps
+      // every model-visible user message except the skipped sources above.
+      if (!full && hasRealUser && kind !== 'user') continue
     }
     if (event.type === 'tool/result') {
       const name = callNames.get(event.data.message.toolCallId ?? event.data.message.source?.callId)
@@ -208,18 +219,26 @@ export function extractTurn(events, turn, options = {}) {
       : event.type === 'tool/result'
         ? maxToolResultChars
         : maxCharsPerMessage
-    const formatted = formatMessage(message, { callNames, event, limit, includeSeq: includeSeqs })
+    const formatted = formatMessage(message, { callNames, event, limit, includeSeq: includeSeqs, includeReasoning })
     if (formatted.trim().length === 0) continue
     parts.push(formatted)
+    if (event.type === 'user/message') {
+      userParts.push(formatted)
+    } else {
+      agentParts.push(formatted)
+    }
     messageCount += 1
   }
 
   const startEvent = events[window.startIndex]
   const endEvent = events[window.endIndex]
-  const text = full ? parts.join('\n\n') : capTotal(parts.join('\n\n'), maxTotalChars)
+  const join = list => (full ? list.join('\n\n') : capTotal(list.join('\n\n'), maxTotalChars))
+  const text = join(parts)
   return {
     turn,
     text,
+    userText: join(userParts),
+    agentText: join(agentParts),
     messageCount,
     timeStart: startEvent.time,
     timeEnd: endEvent.time,

@@ -18,15 +18,6 @@ const SYSTEM_PROMPT = [
   'Write in the conversation\'s dominant language. Output only the summary text.',
 ].join(' ')
 
-function capChars(text, limit) {
-  if (!Number.isFinite(limit) || limit <= 0 || text.length <= limit) return text
-  const marker = `\n[... ${text.length - limit} characters omitted ...]\n`
-  const remaining = Math.max(0, limit - marker.length)
-  const head = Math.ceil(remaining * 0.6)
-  const tail = Math.max(0, remaining - head)
-  return `${text.slice(0, head)}${marker}${tail === 0 ? '' : text.slice(-tail)}`
-}
-
 function conversationTarget(agent) {
   const latest = agent.session.requestHeader()?.config
   if (latest !== undefined && latest.provider.length > 0 && latest.model.length > 0) {
@@ -99,7 +90,7 @@ export function resolveSummaryTarget(config, agent, ctx) {
  * is also reduced when the target model's context window is known and smaller
  * than the configured `maxInputChars`.
  */
-export async function resolveSummaryRequest(ctx, config, agent, signal) {
+export async function resolveSummaryRequest(ctx, config, agent, signal, options = {}) {
   const target = resolveSummaryTarget(config, agent, ctx)
   if (target === undefined) return undefined
 
@@ -119,7 +110,23 @@ export async function resolveSummaryRequest(ctx, config, agent, signal) {
     requestedReasoningEffort: reasoning.requested,
     reasoningEffort: reasoning.effort,
     reasoningEffortSource: reasoning.source,
-    ...summaryRequestLimits(config, modelInfo, { reasoningOff: reasoning.effort === 'off' }),
+    ...summaryRequestLimits(config, modelInfo, { reasoningOff: reasoning.effort === 'off', ...options }),
+  }
+}
+
+/**
+ * Recompute only the request limits for a different output target while
+ * keeping the resolved provider/model and reasoning choice. Leaf summaries
+ * use this to give the user and agent sections independent output caps.
+ */
+export function retargetSummaryRequest(config, request, targetTokens) {
+  if (request === undefined) return undefined
+  return {
+    ...request,
+    ...summaryRequestLimits(config, request.modelInfo, {
+      reasoningOff: request.reasoningEffort === 'off',
+      targetTokens,
+    }),
   }
 }
 
@@ -127,50 +134,18 @@ export function estimateSummaryTokens(text) {
   return Math.ceil(String(text).length / 4)
 }
 
-/** Enforce the node ceiling even if an adapter ignores the output cap. */
-export function capSummary(text, config) {
-  return capChars(String(text), Math.max(256, config.leafTokens * 4))
-}
-
-export function leafPrompt(turnData, config, maxInputChars = config.maxInputChars) {
-  const text = capChars(turnData.text, maxInputChars)
-  return [
-    `Compress this single conversation turn into a compact retrieval summary of at most ${config.leafTokens} tokens.`,
-    'Focus on the user request, the actions taken, the outcome, and any facts that would let a later reader decide whether to retrieve this turn in full.',
-    '',
-    `Turn ${turnData.turn}, spanning events ${turnData.seqStart}-${turnData.seqEnd}.`,
-    '',
-    '<turn>',
-    text,
-    '</turn>',
-  ].join('\n')
-}
-
-export function parentPrompt(children, config, maxInputChars = config.maxInputChars) {
-  const lines = [
-    `Compress these ${children.length} child summaries into one retrieval node covering turns ${Math.min(...children.map(child => child.turnStart))}-${Math.max(...children.map(child => child.turnEnd))}.`,
-    `Keep distinct user goals, decisions, files, commands, errors, and unresolved work so a later reader can tell which older range holds a detail. Output at most ${config.leafTokens} tokens.`,
-    '',
-    '<children>',
-  ]
-  for (const child of children) {
-    lines.push(`[${child.id}] turns ${child.turnStart}-${child.turnEnd}: ${child.summary}`)
-  }
-  lines.push('</children>')
-  return capChars(lines.join('\n'), maxInputChars)
-}
-
-export function fallbackLeafSummary(turnData, config) {
-  if (turnData.text.trim().length === 0) return '[No model-visible messages in this turn.]'
-  return `[Automatic summary unavailable; truncated transcript follows]\n${capChars(turnData.text, Math.max(512, config.leafTokens * 4 - 64))}`
-}
-
-export function fallbackParentSummary(children, config) {
-  const body = children
-    .map(child => `[${child.id}] turns ${child.turnStart}-${child.turnEnd}: ${child.summary}`)
-    .join('\n')
-  return `[Automatic summary unavailable; child summaries follow]\n${capChars(body, Math.max(512, config.leafTokens * 4 - 64))}`
-}
+export {
+  capLeafSections,
+  capSummary,
+  fallbackAgentSummary,
+  fallbackLeafSummary,
+  fallbackParentSummary,
+  fallbackUserSummary,
+  leafAgentPrompt,
+  leafSectionTokenBudgets,
+  leafUserPrompt,
+  parentPrompt,
+} from './sections.js'
 
 function withDiagnostics(error, diagnostics) {
   if (error instanceof Error) {
@@ -214,6 +189,7 @@ export async function summarize(ctx, config, agent, prompt, signal, request) {
     source: target?.source,
     compactionScope: target?.compactionScope,
     leafTokens: config.leafTokens,
+    targetTokens: resolved?.targetTokens,
     requestedMaxTokens: resolved?.requestedMaxTokens,
     requestMaxTokens: resolved?.maxOutputTokens ?? null,
     outputMode: resolved?.unbounded ? 'model-default' : 'capped',
